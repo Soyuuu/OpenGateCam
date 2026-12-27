@@ -13,8 +13,8 @@ enum ColorProfileOption: String, CaseIterable, Identifiable, Sendable {
     var label: String {
         switch self {
         case .rec709: return "Rec.709 / P3"
-        case .appleLogGen1: return "Apple Log (Gen 1)"
-        case .appleLog2Slot: return "Apple Log 2 (JSON Slot)"
+        case .appleLogGen1: return "Apple Log (Rec.2020)"
+        case .appleLog2Slot: return "Apple Log 2 (Apple Wide Gamut)"
         }
     }
 
@@ -42,12 +42,12 @@ enum ColorMetadataTag: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .rec709Neutral: return "Rec.709 (Neutral / Manual CST)"
         case .displayP3: return "Display P3 D65"
-        case .ituR2020: return "ITU-R BT.2020 (Apple Log Gamut)"
+        case .ituR2020: return "ITU-R BT.2020 (Apple Log / Log 2)"
         }
     }
 }
 
-// MARK: - Pluggable OETF Log Constants (Matched to Shaders.metal)
+// MARK: - Pluggable OETF Log Constants (Official Apple Log / Log 2 Curve)
 
 struct LogProfileConstants: Codable, Equatable, Sendable {
     var name: String
@@ -58,9 +58,9 @@ struct LogProfileConstants: Codable, Equatable, Sendable {
     var gamma: Float
     var delta: Float
 
-    /// Official public Apple Log Gen 1 OETF constants (SPEC 6.2).
+    /// Official Apple Log / Apple Log 2 OETF constants (identical transfer curve; gamut differs).
     static let appleLogGen1 = LogProfileConstants(
-        name: "Apple Log Gen 1",
+        name: "Apple Log (Official)",
         R0: -0.05641088,
         Rt: 0.01,
         c: 47.28711236,
@@ -69,25 +69,22 @@ struct LogProfileConstants: Codable, Equatable, Sendable {
         delta: 0.69336945
     )
 
-    static let sampleTemplateJSON: String = """
-    {
-      "name": "Apple Log 2 Custom",
-      "R0": -0.05641088,
-      "Rt": 0.01,
-      "c": 47.28711236,
-      "beta": 0.00964052,
-      "gamma": 0.08550479,
-      "delta": 0.69336945
-    }
-    """
+    static let appleLog2BuiltIn = LogProfileConstants(
+        name: "Apple Log 2 (Apple Wide Gamut)",
+        R0: -0.05641088,
+        Rt: 0.01,
+        c: 47.28711236,
+        beta: 0.00964052,
+        gamma: 0.08550479,
+        delta: 0.69336945
+    )
 }
 
-// MARK: - LogProfiles Store & CIE 1931 Gamut Matrix Math
+// MARK: - LogProfiles Store & CIE 1931 Gamut Matrix Solver
 
 enum LogProfiles {
     private static let appleLog2SlotKey = "opengatecam.color.appleLog2Slot"
 
-    /// Returns persisted custom Apple Log 2 constants if user imported official JSON; nil if unconfigured.
     static func loadAppleLog2Slot() -> LogProfileConstants? {
         guard let data = UserDefaults.standard.data(forKey: appleLog2SlotKey),
               let decoded = try? JSONDecoder().decode(LogProfileConstants.self, from: data) else {
@@ -122,12 +119,22 @@ enum LogProfiles {
         case .rec709, .appleLogGen1:
             return .appleLogGen1
         case .appleLog2Slot:
-            // Never fabricate unofficial Apple Log 2 constants; fall back to official Gen 1 until JSON imported.
-            return loadAppleLog2Slot() ?? .appleLogGen1
+            return loadAppleLog2Slot() ?? .appleLog2BuiltIn
         }
     }
 
-    // MARK: - CIE 1931 D65 Chromaticity -> RGB-to-XYZ & Display P3 -> Rec.2020 Matrix
+    static func gamutMatrix(for profile: ColorProfileOption) -> simd_float3x3 {
+        switch profile {
+        case .rec709:
+            return matrix_identity_float3x3
+        case .appleLogGen1:
+            return displayP3ToRec2020Matrix
+        case .appleLog2Slot:
+            return displayP3ToAppleWideGamutMatrix
+        }
+    }
+
+    // MARK: - CIE 1931 D65 Chromaticity Primaries
 
     struct ChromaticityPrimaries {
         let r: SIMD2<Double>
@@ -136,37 +143,56 @@ enum LogProfiles {
         let white: SIMD2<Double>
 
         static let displayP3D65 = ChromaticityPrimaries(
-            r: SIMD2<Double>(0.680, 0.320),
-            g: SIMD2<Double>(0.265, 0.690),
-            b: SIMD2<Double>(0.150, 0.060),
+            r: SIMD2<Double>(0.6800, 0.3200),
+            g: SIMD2<Double>(0.2650, 0.6900),
+            b: SIMD2<Double>(0.1500, 0.0600),
             white: SIMD2<Double>(0.3127, 0.3290)
         )
 
         static let rec2020D65 = ChromaticityPrimaries(
-            r: SIMD2<Double>(0.708, 0.292),
-            g: SIMD2<Double>(0.170, 0.797),
-            b: SIMD2<Double>(0.131, 0.046),
+            r: SIMD2<Double>(0.7080, 0.2920),
+            g: SIMD2<Double>(0.1700, 0.7970),
+            b: SIMD2<Double>(0.1310, 0.0460),
+            white: SIMD2<Double>(0.3127, 0.3290)
+        )
+
+        /// Official Apple Wide Gamut D65 primaries (OpenColorIO / Apple Log 2 spec).
+        static let appleWideGamutD65 = ChromaticityPrimaries(
+            r: SIMD2<Double>(0.7250, 0.3010),
+            g: SIMD2<Double>(0.2210, 0.8140),
+            b: SIMD2<Double>(0.0680, -0.0760),
             white: SIMD2<Double>(0.3127, 0.3290)
         )
     }
 
-    /// Computes exact linear 3x3 matrix mapping Display P3 D65 RGB -> Rec.2020 D65 RGB.
+    /// Linear 3x3 matrix: Display P3 D65 -> Rec.2020 D65 (Apple Log Gen 1).
     static let displayP3ToRec2020Matrix: simd_float3x3 = {
-        let p3ToXYZ = rgbToXYZMatrix(primaries: .displayP3D65)
-        let rec2020ToXYZ = rgbToXYZMatrix(primaries: .rec2020D65)
-        let m64 = simd_inverse(rec2020ToXYZ) * p3ToXYZ
+        convertMatrix(from: .displayP3D65, to: .rec2020D65)
+    }()
+
+    /// Linear 3x3 matrix: Display P3 D65 -> Apple Wide Gamut D65 (Apple Log 2).
+    static let displayP3ToAppleWideGamutMatrix: simd_float3x3 = {
+        convertMatrix(from: .displayP3D65, to: .appleWideGamutD65)
+    }()
+
+    private static func convertMatrix(
+        from src: ChromaticityPrimaries,
+        to dst: ChromaticityPrimaries
+    ) -> simd_float3x3 {
+        let srcToXYZ = rgbToXYZMatrix(primaries: src)
+        let dstToXYZ = rgbToXYZMatrix(primaries: dst)
+        let m64 = simd_inverse(dstToXYZ) * srcToXYZ
         return simd_float3x3(columns: (
             SIMD3<Float>(Float(m64.columns.0.x), Float(m64.columns.0.y), Float(m64.columns.0.z)),
             SIMD3<Float>(Float(m64.columns.1.x), Float(m64.columns.1.y), Float(m64.columns.1.z)),
             SIMD3<Float>(Float(m64.columns.2.x), Float(m64.columns.2.y), Float(m64.columns.2.z))
         ))
-    }()
+    }
 
     private static func rgbToXYZMatrix(primaries: ChromaticityPrimaries) -> simd_double3x3 {
         func xyToXYZ(_ xy: SIMD2<Double>) -> SIMD3<Double> {
             SIMD3<Double>(xy.x / xy.y, 1.0, (1.0 - xy.x - xy.y) / xy.y)
         }
-
         let rXYZ = xyToXYZ(primaries.r)
         let gXYZ = xyToXYZ(primaries.g)
         let bXYZ = xyToXYZ(primaries.b)

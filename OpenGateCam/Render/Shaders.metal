@@ -13,8 +13,8 @@ struct LogShaderParams {
     float beta;
     float gamma;
     float delta;
-    float pad0;
-    float pad1;
+    uint enableGammaAssist; // 1 = view Rec.709 assist on preview while recording Log (when LUT off)
+    uint mirrorPreviewX;    // 1 = mirror horizontally on front-camera preview only
 };
 
 struct PipelineUniforms {
@@ -25,10 +25,10 @@ struct PipelineUniforms {
     float3 lutDomainMax;        // offset 144 (16 bytes)
     float3 peakingColor;        // offset 160 (16 bytes)
     float2 uvScale;             // offset 176 (8 bytes)  - aspect-fit scale (preview) or (1,1) (record)
-    float2 eisScale;            // offset 184 (8 bytes)  - EIS crop scale (1.00 / 0.95 / 0.90 / 0.85)
+    float2 eisScale;            // offset 184 (8 bytes)  - combined (eisCrop / digitalZoomFactor)
     float2 sourceSize;          // offset 192 (8 bytes)
-    float temporalWeight;       // offset 200 (4 bytes)  - 0 = off, else blend factor for new frame (1/N)
-    float zebraThreshold;       // offset 204 (4 bytes)  - 0.70..1.00
+    float temporalWeight;       // offset 200 (4 bytes)
+    float zebraThreshold;       // offset 204 (4 bytes)
     float peakingThreshold;     // offset 208 (4 bytes)
     float timeSeconds;          // offset 212 (4 bytes)
     uint isFullRange;           // offset 216 (4 bytes)
@@ -61,7 +61,7 @@ vertex VertexOut fullscreenVertex(uint vid [[vertex_id]]) {
     return out;
 }
 
-// MARK: - Gyro-EIS Homography Warp
+// MARK: - Combined Digital Zoom + Gyro-EIS Homography Warp
 
 inline float2 warpEISUV(float2 uv, constant PipelineUniforms& u) {
     float2 centered = (uv - 0.5f) * u.eisScale + 0.5f;
@@ -70,7 +70,7 @@ inline float2 warpEISUV(float2 uv, constant PipelineUniforms& u) {
     return clamp(warped, float2(0.0f), float2(1.0f));
 }
 
-// MARK: - 5-Tap Catmull-Rom Bicubic Luma Sampling
+// MARK: - 5-Tap Catmull-Rom Bicubic Luma Sampling (Explicit LOD 0 for Fragment + Compute)
 
 inline float sampleLumaBicubic(
     texture2d<float, access::sample> tex,
@@ -112,7 +112,7 @@ inline float sampleLumaBicubic(
     return result / max(weightSum, 1e-5f);
 }
 
-// MARK: - Color Space Conversion & Pluggable Software Log + 3D LUT
+// MARK: - Color Space Conversion, Software Log (Apple Log / Log 2), Gamma Assist & 3D LUT
 
 inline float3 ycbcrToRGB(float ySample, float2 cbcrSample, uint isFullRange) {
     float y;
@@ -136,7 +136,6 @@ inline float3 ycbcrToRGB(float ySample, float2 cbcrSample, uint isFullRange) {
     return clamp(float3(r, g, b), 0.0f, 1.0f);
 }
 
-// Inverse Rec.709 / Display P3 transfer function -> Linear Scene Light
 inline float inverseRec709Channel(float v) {
     if (v < 0.081f) {
         return v / 4.5f;
@@ -176,7 +175,7 @@ inline float3 applyLUT3D(
     return clamp(lutTex.sample(trilinear, uvw, level(0.0f)).rgb, 0.0f, 1.0f);
 }
 
-// Shared single-pass color evaluation (EIS -> Scale -> Temporal Blend -> Log -> 3D LUT)
+// Shared single-pass color evaluation (Zoom/EIS -> Scale -> Temporal Blend -> Log -> 3D LUT / Gamma Assist)
 inline float3 evaluateColorPipeline(
     float2 frameUV,
     texture2d<float, access::sample> lumaTex,
@@ -196,15 +195,23 @@ inline float3 evaluateColorPipeline(
     }
 
     float2 chroma = chromaTex.sample(linearSampler, warpedUV, level(0.0f)).rg;
-    float3 rgb = ycbcrToRGB(luma, chroma, u.isFullRange);
+    float3 baseRec709RGB = ycbcrToRGB(luma, chroma, u.isFullRange);
 
     // Optional Slow Shutter Temporal Frame Blending (before Log/LUT)
     if (u.temporalWeight > 0.0f && u.temporalWeight < 0.999f) {
         float3 prevRGB = prevTex.sample(linearSampler, frameUV, level(0.0f)).rgb;
-        rgb = mix(prevRGB, rgb, u.temporalWeight);
+        baseRec709RGB = mix(prevRGB, baseRec709RGB, u.temporalWeight);
     }
 
-    // Optional Software Log (Linearize -> Display P3 to Target Gamut -> Log OETF)
+    // Gamma Display Assist (Preview Only): when shooting Log without a custom LUT,
+    // display the clean Rec.709 monitoring image on screen while recording pure Log to disk!
+    if (u.isRecordPass == 0u && u.enableLog != 0u && u.enableLUT == 0u && u.logParams.enableGammaAssist != 0u) {
+        return baseRec709RGB;
+    }
+
+    float3 rgb = baseRec709RGB;
+
+    // Optional Software Log (Apple Log Rec.2020 or Apple Log 2 Apple Wide Gamut)
     if (u.enableLog != 0u) {
         float3 lin = linearizeRec709(rgb);
         float3 targetLin = max(u.gamutMatrix * lin, float3(u.logParams.R0));
@@ -226,17 +233,17 @@ inline float3 evaluateColorPipeline(
 // MARK: - Preview-Only Monitoring Overlays (False Color, Focus Peaking, Zebra)
 
 inline float3 falseColorForIRE(float ire) {
-    if (ire < 0.02f) return float3(0.45f, 0.00f, 0.70f);  // Crushed Black (Purple)
-    if (ire < 0.10f) return float3(0.05f, 0.25f, 0.90f);  // Deep Shadow (Blue)
-    if (ire < 0.22f) return float3(0.00f, 0.65f, 0.85f);  // Shadow (Cyan)
-    if (ire < 0.38f) return float3(0.28f, 0.28f, 0.28f);  // Dark Grey
-    if (ire < 0.43f) return float3(0.15f, 0.85f, 0.25f);  // 18% Middle Grey (Green)
-    if (ire < 0.52f) return float3(0.50f, 0.50f, 0.50f);  // Mid Grey
-    if (ire < 0.58f) return float3(0.95f, 0.55f, 0.72f);  // Skin Tone (Pink)
-    if (ire < 0.72f) return float3(0.72f, 0.72f, 0.72f);  // Light Grey
-    if (ire < 0.85f) return float3(0.95f, 0.88f, 0.10f);  // High Highlight (Yellow)
-    if (ire < 0.95f) return float3(0.98f, 0.48f, 0.05f);  // Near Clip (Orange)
-    return float3(0.98f, 0.08f, 0.08f);                   // Clipped (Red)
+    if (ire < 0.02f) return float3(0.45f, 0.00f, 0.70f);
+    if (ire < 0.10f) return float3(0.05f, 0.25f, 0.90f);
+    if (ire < 0.22f) return float3(0.00f, 0.65f, 0.85f);
+    if (ire < 0.38f) return float3(0.28f, 0.28f, 0.28f);
+    if (ire < 0.43f) return float3(0.15f, 0.85f, 0.25f);
+    if (ire < 0.52f) return float3(0.50f, 0.50f, 0.50f);
+    if (ire < 0.58f) return float3(0.95f, 0.55f, 0.72f);
+    if (ire < 0.72f) return float3(0.72f, 0.72f, 0.72f);
+    if (ire < 0.85f) return float3(0.95f, 0.88f, 0.10f);
+    if (ire < 0.95f) return float3(0.98f, 0.48f, 0.05f);
+    return float3(0.98f, 0.08f, 0.08f);
 }
 
 inline float sampleEdgeMagnitude(
@@ -277,9 +284,12 @@ fragment float4 mainCameraFragment(
         return float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
 
+    if (u.isRecordPass == 0u && u.logParams.mirrorPreviewX != 0u) {
+        frameUV.x = 1.0f - frameUV.x;
+    }
+
     float3 rgb = evaluateColorPipeline(frameUV, lumaTex, chromaTex, lutTex, prevTex, u, linearSampler);
 
-    // Assist overlays are strictly preview-only (never baked into record or scopes)
     if (u.isRecordPass == 0u) {
         float lumaIRE = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
 
@@ -315,18 +325,15 @@ inline float3 rgbToYCbCrNormalized(float3 rgb, uint useBT2020) {
     float cb;
     float cr;
     if (useBT2020 != 0u) {
-        // ITU-R BT.2020 non-constant luminance
         y  =  0.262700f * rgb.r + 0.678000f * rgb.g + 0.059300f * rgb.b;
         cb = -0.139630f * rgb.r - 0.360370f * rgb.g + 0.500000f * rgb.b;
         cr =  0.500000f * rgb.r - 0.459786f * rgb.g - 0.040214f * rgb.b;
     } else {
-        // ITU-R BT.709 / Display P3
         y  =  0.212600f * rgb.r + 0.715200f * rgb.g + 0.072200f * rgb.b;
         cb = -0.114572f * rgb.r - 0.385428f * rgb.g + 0.500000f * rgb.b;
         cr =  0.500000f * rgb.r - 0.454153f * rgb.g - 0.045847f * rgb.b;
     }
 
-    // 10-bit video range [64..940] / [64..960] shifted to upper 10 bits of 16-bit unorm (<< 6)
     float y16  = clamp((64.0f + y * 876.0f), 64.0f, 940.0f) * (64.0f / 65535.0f);
     float cb16 = clamp((512.0f + cb * 896.0f), 64.0f, 960.0f) * (64.0f / 65535.0f);
     float cr16 = clamp((512.0f + cr * 896.0f), 64.0f, 960.0f) * (64.0f / 65535.0f);

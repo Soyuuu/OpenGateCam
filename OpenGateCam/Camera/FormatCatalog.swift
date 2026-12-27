@@ -3,12 +3,13 @@ import CoreMedia
 import CoreVideo
 import Foundation
 
-// MARK: - Physical Lens Definition (iPhone 11 Pro)
+// MARK: - Physical Lens Definition (iPhone 11 Pro: 0.5x / 1x / 2x + Front Camera)
 
 enum CameraLens: String, CaseIterable, Identifiable, Sendable {
     case ultraWide
     case wide
     case telephoto
+    case front
 
     var id: String { rawValue }
 
@@ -17,6 +18,16 @@ enum CameraLens: String, CaseIterable, Identifiable, Sendable {
         case .ultraWide: return "0.5x"
         case .wide: return "1x"
         case .telephoto: return "2x"
+        case .front: return "Front"
+        }
+    }
+
+    var nativeFocalLengthMM: Double {
+        switch self {
+        case .ultraWide: return 13.0
+        case .wide: return 26.0
+        case .telephoto: return 52.0
+        case .front: return 23.0
         }
     }
 
@@ -25,6 +36,7 @@ enum CameraLens: String, CaseIterable, Identifiable, Sendable {
         case .ultraWide: return "13mm"
         case .wide: return "26mm"
         case .telephoto: return "52mm"
+        case .front: return "23mm"
         }
     }
 
@@ -33,6 +45,7 @@ enum CameraLens: String, CaseIterable, Identifiable, Sendable {
         case .ultraWide: return "f/2.4"
         case .wide: return "f/1.8"
         case .telephoto: return "f/2.0"
+        case .front: return "f/2.2"
         }
     }
 
@@ -41,6 +54,7 @@ enum CameraLens: String, CaseIterable, Identifiable, Sendable {
         case .ultraWide: return "13mm Ultra Wide (f/2.4)"
         case .wide: return "26mm Wide (f/1.8 OIS)"
         case .telephoto: return "52mm Telephoto (f/2.0 OIS)"
+        case .front: return "23mm Front TrueDepth (f/2.2)"
         }
     }
 
@@ -49,19 +63,53 @@ enum CameraLens: String, CaseIterable, Identifiable, Sendable {
         case .ultraWide: return .builtInUltraWideCamera
         case .wide: return .builtInWideAngleCamera
         case .telephoto: return .builtInTelephotoCamera
+        case .front: return .builtInWideAngleCamera
         }
     }
 
+    var position: AVCaptureDevice.Position {
+        self == .front ? .front : .back
+    }
+
+    var isFront: Bool {
+        self == .front
+    }
+
     var supportsManualFocus: Bool {
-        self != .ultraWide
+        self == .wide || self == .telephoto
     }
 
     var hasOIS: Bool {
-        self != .ultraWide
+        self == .wide || self == .telephoto
     }
 
     func physicalDevice() -> AVCaptureDevice? {
-        AVCaptureDevice.default(deviceType, for: .video, position: .back)
+        AVCaptureDevice.default(deviceType, for: .video, position: position)
+    }
+}
+
+// MARK: - Focal Length Presets (mm Digital/Optical Zoom)
+
+enum FocalLengthPreset: Int, CaseIterable, Identifiable, Sendable {
+    case mm13 = 13
+    case mm26 = 26
+    case mm35 = 35
+    case mm50 = 50
+    case mm85 = 85
+
+    var id: Int { rawValue }
+
+    var label: String { "\(rawValue)mm" }
+
+    var focalMM: Double { Double(rawValue) }
+
+    /// Preferred physical back lens for maximum optical sharpness when not recording.
+    var optimalBackLens: CameraLens {
+        switch self {
+        case .mm13: return .ultraWide
+        case .mm26, .mm35: return .wide
+        case .mm50, .mm85: return .telephoto
+        }
     }
 }
 
@@ -212,18 +260,9 @@ struct CameraFormatOption: Identifiable, Hashable, Sendable {
     let mediaSubType: FourCharCode
     let fieldOfView: Float
 
-    var pixelCount: Int64 {
-        Int64(width) * Int64(height)
-    }
-
-    var dimensions: CMVideoDimensions {
-        CMVideoDimensions(width: width, height: height)
-    }
-
-    var aspectRatio: Double {
-        guard height > 0 else { return 0 }
-        return Double(width) / Double(height)
-    }
+    var pixelCount: Int64 { Int64(width) * Int64(height) }
+    var dimensions: CMVideoDimensions { CMVideoDimensions(width: width, height: height) }
+    var aspectRatio: Double { height > 0 ? Double(width) / Double(height) : 0 }
 
     var aspectLabel: String {
         if isOpenGate4by3 { return "4:3" }
@@ -232,19 +271,13 @@ struct CameraFormatOption: Identifiable, Hashable, Sendable {
         return String(format: "%.2f:1", aspectRatio)
     }
 
-    var resolutionLabel: String {
-        "\(width)×\(height)"
-    }
-
-    var pixelFormatName: String {
-        FormatCatalog.fourCharCodeString(mediaSubType)
-    }
+    var resolutionLabel: String { "\(width)×\(height)" }
+    var pixelFormatName: String { FormatCatalog.fourCharCodeString(mediaSubType) }
 
     var maxFPSLabel: String {
-        if abs(maxFPS.rounded() - maxFPS) < 0.05 {
-            return "\(Int(maxFPS.rounded())) fps"
-        }
-        return String(format: "%.2f fps", maxFPS)
+        abs(maxFPS.rounded() - maxFPS) < 0.05
+            ? "\(Int(maxFPS.rounded())) fps"
+            : String(format: "%.2f fps", maxFPS)
     }
 
     var summaryLabel: String {
@@ -292,13 +325,10 @@ enum FormatCatalog {
         for (index, format) in device.formats.enumerated() {
             let desc = format.formatDescription
             guard CMFormatDescriptionGetMediaType(desc) == kCMMediaType_Video else { continue }
-
             let subType = CMFormatDescriptionGetMediaSubType(desc)
             guard isSupportedVideoSubType(subType) else { continue }
-
             let dims = CMVideoFormatDescriptionGetDimensions(desc)
             guard dims.width > 0, dims.height > 0 else { continue }
-
             let ranges = format.videoSupportedFrameRateRanges
             guard !ranges.isEmpty else { continue }
 
@@ -344,37 +374,20 @@ enum FormatCatalog {
             let maxFPSRounded: Int
             let isBinned: Bool
         }
-
         var bestByKey: [Key: CameraFormatOption] = [:]
         for option in allFormats(for: device) {
-            let key = Key(
-                width: option.width,
-                height: option.height,
-                maxFPSRounded: Int(option.maxFPS.rounded()),
-                isBinned: option.isBinned
-            )
+            let key = Key(width: option.width, height: option.height, maxFPSRounded: Int(option.maxFPS.rounded()), isBinned: option.isBinned)
             if let existing = bestByKey[key] {
-                if qualityScore(option) > qualityScore(existing) {
-                    bestByKey[key] = option
-                }
+                if qualityScore(option) > qualityScore(existing) { bestByKey[key] = option }
             } else {
                 bestByKey[key] = option
             }
         }
-
         return bestByKey.values.sorted { lhs, rhs in
-            if lhs.isOpenGate4by3 != rhs.isOpenGate4by3 {
-                return lhs.isOpenGate4by3 && !rhs.isOpenGate4by3
-            }
-            if lhs.pixelCount != rhs.pixelCount {
-                return lhs.pixelCount > rhs.pixelCount
-            }
-            if lhs.maxFPS != rhs.maxFPS {
-                return lhs.maxFPS > rhs.maxFPS
-            }
-            if lhs.isBinned != rhs.isBinned {
-                return !lhs.isBinned && rhs.isBinned
-            }
+            if lhs.isOpenGate4by3 != rhs.isOpenGate4by3 { return lhs.isOpenGate4by3 && !rhs.isOpenGate4by3 }
+            if lhs.pixelCount != rhs.pixelCount { return lhs.pixelCount > rhs.pixelCount }
+            if lhs.maxFPS != rhs.maxFPS { return lhs.maxFPS > rhs.maxFPS }
+            if lhs.isBinned != rhs.isBinned { return !lhs.isBinned && rhs.isBinned }
             return lhs.id < rhs.id
         }
     }
@@ -395,7 +408,6 @@ enum FormatCatalog {
             if abs(lhs.maxFPS - rhs.maxFPS) > 0.1 { return lhs.maxFPS > rhs.maxFPS }
             return qualityScore(lhs) > qualityScore(rhs)
         }
-
         guard let best = sorted.first, best.id < device.formats.count else { return nil }
         return (device.formats[best.id], best)
     }
@@ -407,7 +419,6 @@ enum FormatCatalog {
     ) -> (format: AVCaptureDevice.Format, option: CameraFormatOption)? {
         let candidates = allFormats(for: device).filter(\.isSixteenByNine)
         guard !candidates.isEmpty else { return nil }
-
         let exactWidth = candidates.filter { $0.width == targetWidth }
         let pool = exactWidth.isEmpty ? candidates : exactWidth
 
@@ -415,10 +426,7 @@ enum FormatCatalog {
             let lhsSupportsFPS = lhs.maxFPS + 0.05 >= preferredFPS
             let rhsSupportsFPS = rhs.maxFPS + 0.05 >= preferredFPS
             if lhsSupportsFPS != rhsSupportsFPS { return lhsSupportsFPS && !rhsSupportsFPS }
-
-            // Prefer highest FPS capacity (e.g. 60fps for 4K, 60/120/240 for 1080p)
             if abs(lhs.maxFPS - rhs.maxFPS) > 0.1 {
-                // Keep 60fps P3 unbinned preferred over binned 240fps unless high FPS was explicitly requested
                 if preferredFPS <= 60.05 {
                     let lhsHigh = lhs.maxFPS <= 60.5
                     let rhsHigh = rhs.maxFPS <= 60.5
@@ -429,7 +437,6 @@ enum FormatCatalog {
             if lhs.isBinned != rhs.isBinned { return !lhs.isBinned && rhs.isBinned }
             return qualityScore(lhs) > qualityScore(rhs)
         }
-
         guard let best = sorted.first, best.id < device.formats.count else { return nil }
         return (device.formats[best.id], best)
     }
@@ -438,16 +445,11 @@ enum FormatCatalog {
         let standards: [Double] = [24.0, 25.0, 30.0, 48.0, 50.0, 60.0, 120.0, 240.0]
         let ranges = format.videoSupportedFrameRateRanges
         var available: [Double] = []
-
         for fps in standards {
-            let supported = ranges.contains { range in
-                fps >= range.minFrameRate - 0.05 && fps <= range.maxFrameRate + 0.05
-            }
-            if supported {
+            if ranges.contains(where: { fps >= $0.minFrameRate - 0.05 && fps <= $0.maxFrameRate + 0.05 }) {
                 available.append(fps)
             }
         }
-
         if available.isEmpty, let maxRate = ranges.map(\.maxFrameRate).max() {
             available.append(floor(maxRate))
         }
@@ -462,7 +464,6 @@ enum FormatCatalog {
         guard !ranges.isEmpty else {
             return (CMTime(value: 1, timescale: 30), 30.0)
         }
-
         let matchingRange = ranges.first { range in
             targetFPS >= range.minFrameRate - 0.05 && targetFPS <= range.maxFrameRate + 0.05
         } ?? ranges.min { lhs, rhs in

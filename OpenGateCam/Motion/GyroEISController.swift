@@ -41,13 +41,23 @@ enum GyroEISLevel: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// Low-pass SLERP factor (lower = smoother, heavier stabilization).
-    var smoothingAlpha: Float {
+    /// Base smoothing alpha for small hand tremors (ramped up adaptively during fast pans to prevent lag).
+    var baseSmoothingAlpha: Float {
         switch self {
         case .off: return 1.0
-        case .light: return 0.22
-        case .medium: return 0.14
-        case .strong: return 0.08
+        case .light: return 0.32
+        case .medium: return 0.22
+        case .strong: return 0.14
+        }
+    }
+
+    /// Maximum allowed lag angle (radians) before adaptive catch-up accelerates.
+    var maxAdaptiveLagRad: Float {
+        switch self {
+        case .off: return 0.0
+        case .light: return 0.030  // ~1.7°
+        case .medium: return 0.050 // ~2.9°
+        case .strong: return 0.072 // ~4.1°
         }
     }
 
@@ -82,16 +92,13 @@ struct AxisSignConfig: Codable, Equatable, Sendable {
 // MARK: - IMU Ring Buffer Sample
 
 struct IMUMotionSample: Sendable {
-    /// Host clock seconds (`CMDeviceMotion.timestamp`, same clock as `CMClockGetHostTimeClock()`).
     let timestamp: Double
     let quaternion: simd_quatf
-    /// Rad/s from CoreMotion `rotationRate`.
     let rotationRate: SIMD3<Double>
-    /// Total acceleration in g (`gravity + userAcceleration`).
     let totalAcceleration: SIMD3<Double>
 }
 
-// MARK: - GyroEISController (100 Hz CoreMotion + SLERP + Homography)
+// MARK: - GyroEISController (100 Hz CoreMotion + Adaptive Low-Latency SLERP + Homography)
 
 final class GyroEISController {
     private let motionManager = CMMotionManager()
@@ -116,7 +123,6 @@ final class GyroEISController {
     private var landscapeRightAxis: AxisSignConfig
     private var landscapeLeftAxis: AxisSignConfig
 
-    /// Optional live stream hook for GCSVLogger.
     var onNewMotionSample: ((IMUMotionSample) -> Void)?
 
     private static let rightAxisKey = "opengatecam.eis.axis.landscapeRight"
@@ -200,7 +206,7 @@ final class GyroEISController {
         }
     }
 
-    // MARK: - Ingestion & Query (for GCSVLogger Pre-Roll)
+    // MARK: - Ingestion & Pre-Roll Query
 
     private func ingest(motion: CMDeviceMotion) {
         let q = motion.attitude.quaternion
@@ -230,7 +236,6 @@ final class GyroEISController {
         callback?(sample)
     }
 
-    /// Returns chronologically sorted IMU samples within `[startTime, endTime]` (used for 200 ms GCSV pre-roll).
     func samples(from startTime: Double, to endTime: Double) -> [IMUMotionSample] {
         lock.lock()
         let snapshot = ringBuffer
@@ -241,15 +246,15 @@ final class GyroEISController {
             .sorted { $0.timestamp < $1.timestamp }
     }
 
-    // MARK: - Frame-Synced Homography Calculation
+    // MARK: - Frame-Synced Adaptive Homography (Zero Rubber-Band Lag)
 
-    /// Computes normalized UV-space homography `H = K * R_comp * inverse(K)` for a video frame.
     func homographyForFrame(
         ptsSeconds: Double,
         frameWidth: Int,
         frameHeight: Int,
         horizontalFOVDegrees: Float,
-        intrinsicMatrix: simd_float3x3?
+        intrinsicMatrix: simd_float3x3?,
+        isFrontCamera: Bool = false
     ) -> (homography: simd_float3x3, uvScale: Float) {
         lock.lock()
         let level = currentLevel
@@ -258,34 +263,43 @@ final class GyroEISController {
             return (matrix_identity_float3x3, 1.0)
         }
 
-        let qRaw = interpolateQuaternionLocked(at: ptsSeconds)
+        let (qRaw, angularSpeed) = interpolateSampleLocked(at: ptsSeconds)
         let axisCfg = isLandscapeLeft ? landscapeLeftAxis : landscapeRightAxis
 
         let qSmooth: simd_quatf
         if let prev = smoothedQuaternion {
-            qSmooth = simd_slerp(prev, qRaw, level.smoothingAlpha)
+            // Compute angular separation between smoothed path and raw camera pose
+            let dotVal = min(1.0, abs(simd_dot(prev.vector, qRaw.vector)))
+            let separationRad = 2.0 * acos(dotVal)
+
+            // Velocity-aware & lag-clamped adaptive alpha:
+            // - Micro handshake (low omega & small separation) -> strong stabilization (baseSmoothingAlpha)
+            // - Intentional pan/tilt (higher omega or approaching crop border) -> fast catch-up (no rubber-band delay!)
+            let speedFactor = min(1.0, max(0.0, (angularSpeed - 0.25) / 1.15))
+            let lagFactor = min(1.0, max(0.0, separationRad / max(level.maxAdaptiveLagRad, 0.01)))
+            let boost = max(speedFactor, lagFactor * lagFactor)
+            let effectiveAlpha = min(0.78, level.baseSmoothingAlpha + boost * (0.72 - level.baseSmoothingAlpha))
+
+            qSmooth = simd_slerp(prev, qRaw, effectiveAlpha)
         } else {
             qSmooth = qRaw
         }
         smoothedQuaternion = qSmooth
         lock.unlock()
 
-        // Compensation rotation: difference between intentional smooth path and instantaneous shake
         let qComp = simd_normalize(simd_inverse(qSmooth) * qRaw)
-
-        // Convert to Euler angles, apply per-orientation axis sign mapping, and clamp to prevent black borders
         let rawEuler = Self.eulerAngles(from: qComp)
+
         var pitch = axisCfg.swapPitchYaw ? rawEuler.y : rawEuler.x
         var yaw = axisCfg.swapPitchYaw ? rawEuler.x : rawEuler.y
         var roll = rawEuler.z
 
         pitch *= axisCfg.pitchSign
-        yaw *= axisCfg.yawSign
-        roll *= axisCfg.rollSign
+        yaw *= axisCfg.yawSign * (isFrontCamera ? -1.0 : 1.0)
+        roll *= axisCfg.rollSign * (isFrontCamera ? -1.0 : 1.0)
 
         let fovRad = max(20.0, min(130.0, horizontalFOVDegrees)) * (.pi / 180.0)
         let marginRatio = (1.0 - level.uvScale) * 0.5
-        // Safe angular limits derived from crop margin and camera FOV
         let maxYawRad = atan(marginRatio * 1.65 * tan(fovRad * 0.5))
         let aspect = Float(max(1, frameWidth)) / Float(max(1, frameHeight))
         let maxPitchRad = maxYawRad / max(aspect, 1.0)
@@ -297,7 +311,6 @@ final class GyroEISController {
 
         let clampedRot = Self.rotationMatrix(pitch: pitch, yaw: yaw, roll: roll)
 
-        // Build normalized UV intrinsics K (mapping [0..1] UV to camera rays)
         let w = Float(max(1, frameWidth))
         let h = Float(max(1, frameHeight))
         let fxNorm: Float
@@ -333,9 +346,9 @@ final class GyroEISController {
         return (homography, level.uvScale)
     }
 
-    // MARK: - Interpolation & Math Helpers
+    // MARK: - Interpolation & Math
 
-    private func interpolateQuaternionLocked(at timestamp: Double) -> simd_quatf {
+    private func interpolateSampleLocked(at timestamp: Double) -> (simd_quatf, Float) {
         var before: IMUMotionSample?
         var after: IMUMotionSample?
 
@@ -353,32 +366,25 @@ final class GyroEISController {
 
         if let b = before, let a = after {
             let span = a.timestamp - b.timestamp
+            let speed = Float(simd_length(a.rotationRate))
             if span > 1e-6 {
                 let t = Float(max(0.0, min(1.0, (timestamp - b.timestamp) / span)))
-                return simd_slerp(b.quaternion, a.quaternion, t)
+                return (simd_slerp(b.quaternion, a.quaternion, t), speed)
             }
-            return b.quaternion
+            return (b.quaternion, speed)
         }
-        return before?.quaternion ?? after?.quaternion ?? simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        let fallback = before ?? after
+        let q = fallback?.quaternion ?? simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        let speed = fallback.map { Float(simd_length($0.rotationRate)) } ?? 0
+        return (q, speed)
     }
 
     private static func eulerAngles(from q: simd_quatf) -> SIMD3<Float> {
-        let x = q.imag.x
-        let y = q.imag.y
-        let z = q.imag.z
-        let w = q.real
-
-        let sinrCosp = 2.0 * (w * x + y * z)
-        let cosrCosp = 1.0 - 2.0 * (x * x + y * y)
-        let pitch = atan2(sinrCosp, cosrCosp)
-
+        let x = q.imag.x, y = q.imag.y, z = q.imag.z, w = q.real
+        let pitch = atan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y))
         let sinp = 2.0 * (w * y - z * x)
         let yaw = abs(sinp) >= 1.0 ? copysign(.pi / 2.0, sinp) : asin(sinp)
-
-        let sinyCosp = 2.0 * (w * z + x * y)
-        let cosyCosp = 1.0 - 2.0 * (y * y + z * z)
-        let roll = atan2(sinyCosp, cosyCosp)
-
+        let roll = atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
         return SIMD3<Float>(pitch, yaw, roll)
     }
 

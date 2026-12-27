@@ -5,6 +5,45 @@ import MetalKit
 import QuartzCore
 import simd
 
+// MARK: - Viewfinder Preview Resolution (360p / 720p / 1080p / Max)
+
+enum ViewfinderResolutionOption: String, CaseIterable, Identifiable, Sendable {
+    case p360
+    case p720
+    case p1080
+    case maxOutput
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .p360: return "360p (Coolest)"
+        case .p720: return "720p (Smooth Default)"
+        case .p1080: return "1080p (Sharp)"
+        case .maxOutput: return "Max (Native Retina)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .p360: return "360p"
+        case .p720: return "720p"
+        case .p1080: return "1080p"
+        case .maxOutput: return "MAX"
+        }
+    }
+
+    /// Maximum short-edge height in pixels for the preview `MTKView` drawable (nil = native Retina scale).
+    var maxShortEdgePixels: CGFloat? {
+        switch self {
+        case .p360: return 360
+        case .p720: return 720
+        case .p1080: return 1080
+        case .maxOutput: return nil
+        }
+    }
+}
+
 // MARK: - Peaking Color Option
 
 enum FocusPeakingColor: String, CaseIterable, Identifiable, Sendable {
@@ -14,7 +53,6 @@ enum FocusPeakingColor: String, CaseIterable, Identifiable, Sendable {
     case cyan
 
     var id: String { rawValue }
-
     var label: String { rawValue.capitalized }
 
     var rgb: SIMD3<Float> {
@@ -36,16 +74,18 @@ struct LogShaderParams {
     var beta: Float
     var gamma: Float
     var delta: Float
-    var pad0: Float = 0
-    var pad1: Float = 0
+    var enableGammaAssist: UInt32
+    var mirrorPreviewX: UInt32
 
-    init(from constants: LogProfileConstants) {
+    init(from constants: LogProfileConstants, enableGammaAssist: Bool, mirrorPreviewX: Bool) {
         self.R0 = constants.R0
         self.Rt = constants.Rt
         self.c = constants.c
         self.beta = constants.beta
         self.gamma = constants.gamma
         self.delta = constants.delta
+        self.enableGammaAssist = enableGammaAssist ? 1 : 0
+        self.mirrorPreviewX = mirrorPreviewX ? 1 : 0
     }
 }
 
@@ -75,15 +115,18 @@ struct PipelineUniforms {
     var useBT2020YCbCr: UInt32
 }
 
-// MARK: - Pipeline Configuration Snapshot (Thread-Safe)
+// MARK: - Pipeline Configuration Snapshot
 
 struct PipelineRenderConfig {
     var colorProfile: ColorProfileOption = .rec709
     var logConstants: LogProfileConstants = .appleLogGen1
     var colorMetadata: ColorMetadataTag = .displayP3
+    var enableGammaAssist: Bool = true
+    var mirrorFrontPreview: Bool = true
+    var isFrontCamera: Bool = false
     var lutMode: LUTApplicationMode = .off
     var activeLUT: LoadedLUT?
-    var temporalBlendFrames: Int = 1 // 1 = Off, 2..12 = Slow Shutter Temporal Blend
+    var temporalBlendFrames: Int = 1
     var enableZebra: Bool = false
     var zebraThreshold: Float = 0.90
     var enablePeaking: Bool = false
@@ -91,7 +134,7 @@ struct PipelineRenderConfig {
     var enableFalseColor: Bool = false
 }
 
-// MARK: - MetalPipeline (Single-Pass, Zero-Copy, BGRA 8-bit + x420 10-bit + Scopes)
+// MARK: - MetalPipeline (Event-Driven Smooth Preview + Zero-Copy 8/10-bit Record + Scopes)
 
 final class MetalPipeline: NSObject {
     let device: MTLDevice
@@ -108,7 +151,6 @@ final class MetalPipeline: NSObject {
     private let dummyPrev2D: MTLTexture
     private let scopeDownscaleTexture: MTLTexture
 
-    // Ping-pong single accumulation texture for Slow Shutter Temporal Blending (output-sized BGRA8, never 4K RGBA16F ring buffer)
     private var temporalAccumA: MTLTexture?
     private var temporalAccumB: MTLTexture?
     private var temporalUseAAsPrev = true
@@ -117,8 +159,11 @@ final class MetalPipeline: NSObject {
     private let stateLock = NSLock()
     private var latestPreviewBuffer: CVPixelBuffer?
     private var latestPreviewHomography: simd_float3x3 = matrix_identity_float3x3
-    private var latestPreviewEISScale: Float = 1.0
+    private var latestPreviewCropScale: Float = 1.0
     private var renderConfig = PipelineRenderConfig()
+
+    private weak var attachedPreviewView: MTKView?
+    private var pendingPreviewDraw = false
 
     private var recordFrameCounter: UInt64 = 0
     private var previewFrameCounter: UInt64 = 0
@@ -153,7 +198,6 @@ final class MetalPipeline: NSObject {
             fatalError("Failed to compile Metal pipeline states: \(error)")
         }
 
-        // 1x1x1 dummy 3D LUT texture
         let lutDesc = MTLTextureDescriptor()
         lutDesc.textureType = .type3D
         lutDesc.pixelFormat = .rgba16Float
@@ -166,12 +210,8 @@ final class MetalPipeline: NSObject {
             fatalError("Failed to allocate dummy 3D texture.")
         }
 
-        // 1x1 dummy 2D texture for temporal slot when disabled
         let prevDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm,
-            width: 1,
-            height: 1,
-            mipmapped: false
+            pixelFormat: .bgra8Unorm, width: 1, height: 1, mipmapped: false
         )
         prevDesc.usage = [.shaderRead]
         prevDesc.storageMode = .shared
@@ -179,7 +219,6 @@ final class MetalPipeline: NSObject {
             fatalError("Failed to allocate dummy 2D texture.")
         }
 
-        // Fixed 320x240 shared texture for ScopesEngine (SPEC 7.4 resolution cap)
         let scopeDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm,
             width: ScopesEngine.scopeWidth,
@@ -211,7 +250,33 @@ final class MetalPipeline: NSObject {
         self.recordTextureCache = rCache
     }
 
-    // MARK: - Thread-Safe Config Updates
+    // MARK: - Preview View Attachment (Event-Driven Zero-Judder Redraw)
+
+    func attachPreviewView(_ view: MTKView) {
+        stateLock.lock()
+        attachedPreviewView = view
+        stateLock.unlock()
+    }
+
+    func requestPreviewRedraw() {
+        stateLock.lock()
+        guard !pendingPreviewDraw, let view = attachedPreviewView else {
+            stateLock.unlock()
+            return
+        }
+        pendingPreviewDraw = true
+        stateLock.unlock()
+
+        DispatchQueue.main.async { [weak self, weak view] in
+            guard let self else { return }
+            self.stateLock.lock()
+            self.pendingPreviewDraw = false
+            self.stateLock.unlock()
+            view?.setNeedsDisplay()
+        }
+    }
+
+    // MARK: - Config & Frame Ingestion
 
     func updateConfig(_ update: (inout PipelineRenderConfig) -> Void) {
         stateLock.lock()
@@ -221,6 +286,7 @@ final class MetalPipeline: NSObject {
             temporalHasSeed = false
         }
         stateLock.unlock()
+        requestPreviewRedraw()
     }
 
     func resetTemporalHistory() {
@@ -232,13 +298,16 @@ final class MetalPipeline: NSObject {
     func updatePreviewFrame(
         pixelBuffer: CVPixelBuffer,
         homography: simd_float3x3,
-        eisScale: Float
+        eisScale: Float,
+        zoomScale: Float
     ) {
+        let combinedScale = max(0.15, min(1.0, eisScale / max(1.0, zoomScale)))
         stateLock.lock()
         latestPreviewBuffer = pixelBuffer
         latestPreviewHomography = homography
-        latestPreviewEISScale = eisScale
+        latestPreviewCropScale = combinedScale
         stateLock.unlock()
+        requestPreviewRedraw()
     }
 
     // MARK: - Zero-Copy Record Pass (8-bit BGRA OR 10-bit x420)
@@ -248,6 +317,7 @@ final class MetalPipeline: NSObject {
         destinationBuffer: CVPixelBuffer,
         homography: simd_float3x3,
         eisScale: Float,
+        zoomScale: Float,
         is10BitYCbCr: Bool
     ) -> Bool {
         guard let cache = recordTextureCache,
@@ -288,9 +358,9 @@ final class MetalPipeline: NSObject {
         guard dstWidth > 0, dstHeight > 0 else { return false }
 
         let isFullRange = CVPixelBufferGetPixelFormatType(sourceBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-        let needsScale = (srcWidth != dstWidth) || (srcHeight != dstHeight)
+        let combinedScale = max(0.15, min(1.0, eisScale / max(1.0, zoomScale)))
+        let needsScale = (srcWidth != dstWidth) || (srcHeight != dstHeight) || (combinedScale < 0.999)
 
-        // Optional Slow Shutter Temporal Blend (runs at output size, single ping-pong BGRA8 texture)
         var prevTexForPass: MTLTexture = dummyPrev2D
         var temporalWeight: Float = 0.0
         if cfg.temporalBlendFrames > 1 {
@@ -312,7 +382,7 @@ final class MetalPipeline: NSObject {
             cfg: cfg,
             homography: homography,
             uvScale: SIMD2<Float>(1.0, 1.0),
-            eisScale: eisScale,
+            cropScale: combinedScale,
             sourceWidth: srcWidth,
             sourceHeight: srcHeight,
             isFullRange: isFullRange,
@@ -325,7 +395,6 @@ final class MetalPipeline: NSObject {
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
         commandBuffer.label = is10BitYCbCr ? "OpenGateCam 10-bit Record Pass" : "OpenGateCam 8-bit Record Pass"
 
-        // If temporal blending is active, update the next accumulation texture (linear/base RGB before Log/LUT)
         if cfg.temporalBlendFrames > 1,
            let nextAccum = (temporalUseAAsPrev ? temporalAccumB : temporalAccumA) {
             var accumUniforms = uniforms
@@ -428,14 +497,9 @@ final class MetalPipeline: NSObject {
     // MARK: - Helpers
 
     private func ensureTemporalTextures(width: Int, height: Int) {
-        if let existing = temporalAccumA, existing.width == width, existing.height == height {
-            return
-        }
+        if let existing = temporalAccumA, existing.width == width, existing.height == height { return }
         let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm,
-            width: width,
-            height: height,
-            mipmapped: false
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
         )
         desc.usage = [.renderTarget, .shaderRead]
         desc.storageMode = .private
@@ -449,7 +513,7 @@ final class MetalPipeline: NSObject {
         cfg: PipelineRenderConfig,
         homography: simd_float3x3,
         uvScale: SIMD2<Float>,
-        eisScale: Float,
+        cropScale: Float,
         sourceWidth: Int,
         sourceHeight: Int,
         isFullRange: Bool,
@@ -459,21 +523,26 @@ final class MetalPipeline: NSObject {
         isRecordPass: Bool
     ) -> PipelineUniforms {
         let useLog = cfg.colorProfile.usesSoftwareLog
-        let gamutMat = useLog ? LogProfiles.displayP3ToRec2020Matrix : matrix_identity_float3x3
+        let gamutMat = LogProfiles.gamutMatrix(for: cfg.colorProfile)
         let lutMin = cfg.activeLUT?.domainMin ?? SIMD3<Float>(0, 0, 0)
         let lutMax = cfg.activeLUT?.domainMax ?? SIMD3<Float>(1, 1, 1)
         let lutSize = UInt32(cfg.activeLUT?.size ?? 0)
         let useBT2020 = (cfg.colorMetadata == .ituR2020) || useLog
+        let mirrorX = !isRecordPass && cfg.isFrontCamera && cfg.mirrorFrontPreview
 
         return PipelineUniforms(
             homography: homography,
             gamutMatrix: gamutMat,
-            logParams: LogShaderParams(from: cfg.logConstants),
+            logParams: LogShaderParams(
+                from: cfg.logConstants,
+                enableGammaAssist: cfg.enableGammaAssist,
+                mirrorPreviewX: mirrorX
+            ),
             lutDomainMin: lutMin,
             lutDomainMax: lutMax,
             peakingColor: cfg.peakingColor.rgb,
             uvScale: uvScale,
-            eisScale: SIMD2<Float>(eisScale, eisScale),
+            eisScale: SIMD2<Float>(cropScale, cropScale),
             sourceSize: SIMD2<Float>(Float(sourceWidth), Float(sourceHeight)),
             temporalWeight: temporalWeight,
             zebraThreshold: cfg.zebraThreshold,
@@ -504,9 +573,7 @@ final class MetalPipeline: NSObject {
         var cvTexture: CVMetalTexture?
         var attributes: CFDictionary?
         if let usage {
-            attributes = [
-                kCVMetalTextureUsage as String: NSNumber(value: usage.rawValue)
-            ] as CFDictionary
+            attributes = [kCVMetalTextureUsage as String: NSNumber(value: usage.rawValue)] as CFDictionary
         }
         let status = CVMetalTextureCacheCreateTextureFromImage(
             kCFAllocatorDefault,
@@ -541,10 +608,12 @@ final class MetalPipeline: NSObject {
     }
 }
 
-// MARK: - MTKViewDelegate (Zero-Copy Live Preview + 320x240 Scopes Pass)
+// MARK: - MTKViewDelegate (Event-Driven Preview + 320x240 Scopes Pass)
 
 extension MetalPipeline: MTKViewDelegate {
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        view.setNeedsDisplay()
+    }
 
     func draw(in view: MTKView) {
         autoreleasepool {
@@ -557,7 +626,7 @@ extension MetalPipeline: MTKViewDelegate {
             stateLock.lock()
             let pixelBuffer = latestPreviewBuffer
             let homography = latestPreviewHomography
-            let eisScale = latestPreviewEISScale
+            let cropScale = latestPreviewCropScale
             let cfg = renderConfig
             stateLock.unlock()
 
@@ -605,7 +674,7 @@ extension MetalPipeline: MTKViewDelegate {
                 cfg: cfg,
                 homography: homography,
                 uvScale: uvScale,
-                eisScale: eisScale,
+                cropScale: cropScale,
                 sourceWidth: srcWidth,
                 sourceHeight: srcHeight,
                 isFullRange: isFullRange,
@@ -615,7 +684,6 @@ extension MetalPipeline: MTKViewDelegate {
                 isRecordPass: false
             )
 
-            // 1. Main screen preview pass
             renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
             renderPassDescriptor.colorAttachments[0].loadAction = .clear
             if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) {
@@ -629,7 +697,7 @@ extension MetalPipeline: MTKViewDelegate {
                 encoder.endEncoding()
             }
 
-            // 2. Optional 320x240 downscaled Scopes pass (~15 Hz, clean signal without assist overlays)
+            // 320x240 downscaled Scopes pass (~15 Hz, clean signal)
             let runScopes = scopesEngine.shouldSampleNow(currentTime: CACurrentMediaTime())
             if runScopes {
                 var scopeUniforms = previewUniforms

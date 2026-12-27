@@ -60,7 +60,7 @@ struct GCSVLensCalibration: Codable, Equatable, Sendable {
     )
 }
 
-// MARK: - GCSVLogger (GYROFLOW IMU LOG v1.3, Async Non-Blocking, 200ms Pre/Post-Roll)
+// MARK: - GCSVLogger (GYROFLOW IMU LOG v1.3, Async Non-Blocking, Orientation-Aware)
 
 final class GCSVLogger {
     private let writerQueue = DispatchQueue(label: "com.opengatecam.gcsv.writer", qos: .utility)
@@ -78,6 +78,7 @@ final class GCSVLogger {
     private var currentLensInfo: String = "wide"
     private var currentCalibration: GCSVLensCalibration = .default
     private var liveEISWasActive: Bool = false
+    private var recordingLandscapeLeft: Bool = false
 
     private weak var eisController: GyroEISController?
 
@@ -86,8 +87,6 @@ final class GCSVLogger {
     init(eisController: GyroEISController) {
         self.eisController = eisController
     }
-
-    // MARK: - Per-Lens Calibration Persistence
 
     static func calibration(for lens: CameraLens) -> GCSVLensCalibration {
         let key = "opengatecam.gcsv.cal.\(lens.rawValue)"
@@ -105,13 +104,12 @@ final class GCSVLogger {
         }
     }
 
-    // MARK: - Lifecycle
-
     func beginSession(
         gcsvURL: URL,
         videoFileName: String,
         lens: CameraLens,
-        liveEISActive: Bool
+        liveEISActive: Bool,
+        isLandscapeLeft: Bool
     ) {
         let cal = Self.calibration(for: lens)
         writerQueue.async { [weak self] in
@@ -123,6 +121,7 @@ final class GCSVLogger {
             self.currentLensInfo = lens.rawValue
             self.currentCalibration = cal
             self.liveEISWasActive = liveEISActive
+            self.recordingLandscapeLeft = isLandscapeLeft
             self.firstFramePTS = nil
             self.pendingLines.removeAll(keepingCapacity: true)
             self.pendingPreFirstFrameSamples.removeAll(keepingCapacity: true)
@@ -135,7 +134,6 @@ final class GCSVLogger {
         }
     }
 
-    /// Anchors time `t = 0` to the exact first video frame PTS and injects 200 ms pre-roll IMU samples.
     func markFirstVideoFrame(ptsSeconds: Double) {
         let preRollSamples = eisController?.samples(
             from: ptsSeconds - prePostRollSeconds,
@@ -147,7 +145,6 @@ final class GCSVLogger {
             self.firstFramePTS = ptsSeconds
             self.writeHeaderLocked()
 
-            // Merge ring-buffer pre-roll + any samples received between beginSession and firstFramePTS
             var merged = preRollSamples + self.pendingPreFirstFrameSamples
             self.pendingPreFirstFrameSamples.removeAll()
             merged.sort { $0.timestamp < $1.timestamp }
@@ -163,7 +160,6 @@ final class GCSVLogger {
         }
     }
 
-    /// Called from CoreMotion callback — never touches disk synchronously!
     func appendMotionSample(_ sample: IMUMotionSample) {
         writerQueue.async { [weak self] in
             guard let self, self.isLogging else { return }
@@ -179,7 +175,6 @@ final class GCSVLogger {
             let tMicros = Int64(((sample.timestamp - anchor) * 1_000_000.0).rounded())
             self.pendingLines.append(Self.formatRow(tMicros: tMicros, sample: sample))
 
-            // Batch flush roughly once per second (~100 samples at 100 Hz)
             if sample.timestamp - self.lastFlushTimestamp >= 1.0 || self.pendingLines.count >= 100 {
                 self.flushLocked()
                 self.lastFlushTimestamp = sample.timestamp
@@ -187,7 +182,6 @@ final class GCSVLogger {
         }
     }
 
-    /// Continues capturing for 200 ms post-roll after the last video frame, then flushes & closes.
     func finishSessionWithPostRoll(completion: (() -> Void)? = nil) {
         writerQueue.asyncAfter(deadline: .now() + prePostRollSeconds) { [weak self] in
             guard let self else {
@@ -213,7 +207,7 @@ final class GCSVLogger {
         }
     }
 
-    // MARK: - Formatting & Disk I/O (writerQueue only)
+    // MARK: - Formatting & Disk I/O
 
     private func writeHeaderLocked() {
         guard !headerWritten else { return }
@@ -225,11 +219,30 @@ final class GCSVLogger {
         let unixTimestamp = Int64(Date().timeIntervalSince1970)
         let readoutStr = String(format: "%.2f", currentCalibration.readoutTimeMs)
 
+        // Flip X/Y sign automatically if holding phone 180 deg rotated (Landscape Left)
+        let resolvedOrientation: String
+        if recordingLandscapeLeft && currentCalibration.orientation == "YxZ" {
+            resolvedOrientation = "yXZ"
+        } else {
+            resolvedOrientation = currentCalibration.orientation
+        }
+
+        let resolvedDirection: Int
+        if recordingLandscapeLeft {
+            switch currentCalibration.readoutDirection {
+            case .leftToRight: resolvedDirection = ReadoutDirection.rightToLeft.rawValue
+            case .rightToLeft: resolvedDirection = ReadoutDirection.leftToRight.rawValue
+            default: resolvedDirection = currentCalibration.readoutDirection.rawValue
+            }
+        } else {
+            resolvedDirection = currentCalibration.readoutDirection.rawValue
+        }
+
         let header = """
         GYROFLOW IMU LOG
         version,1.3
         id,OpenGateCam
-        orientation,\(currentCalibration.orientation)
+        orientation,\(resolvedOrientation)
         note,\(noteText)
         fwversion,iOS
         timestamp,\(unixTimestamp)
@@ -237,7 +250,7 @@ final class GCSVLogger {
         videofilename,\(currentVideoFileName)
         lens_info,\(currentLensInfo)
         frame_readout_time,\(readoutStr)
-        frame_readout_direction,\(currentCalibration.readoutDirection.rawValue)
+        frame_readout_direction,\(resolvedDirection)
         tscale,0.000001
         gscale,0.00001
         ascale,0.00001

@@ -23,7 +23,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     }
 }
 
-// MARK: - 5-Tab Dark Settings Modal (SPEC 7.3)
+// MARK: - 5-Tab Dark Settings Modal
 
 struct SettingsSheetView: View {
     @ObservedObject var appState: AppState
@@ -38,7 +38,6 @@ struct SettingsSheetView: View {
     var body: some View {
         NavigationStack {
             HStack(spacing: 0) {
-                // Left Sidebar Tab Rail (Landscape-friendly Blackmagic modal layout)
                 VStack(spacing: 6) {
                     ForEach(SettingsTab.allCases) { tab in
                         Button {
@@ -55,11 +54,7 @@ struct SettingsSheetView: View {
                             .foregroundColor(selectedTab == tab ? .white : .white.opacity(0.6))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 11)
-                            .background(
-                                selectedTab == tab
-                                    ? Color.blue.opacity(0.30)
-                                    : Color.clear
-                            )
+                            .background(selectedTab == tab ? Color.blue.opacity(0.30) : Color.clear)
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
                         .buttonStyle(.plain)
@@ -67,25 +62,18 @@ struct SettingsSheetView: View {
                     Spacer()
                 }
                 .padding(10)
-                .frame(width: 165)
+                .frame(width: 160)
                 .background(Color(red: 0.06, green: 0.07, blue: 0.09))
 
-                Divider()
-                    .background(Color.white.opacity(0.12))
+                Divider().background(Color.white.opacity(0.12))
 
-                // Active Tab Form Content
                 Group {
                     switch selectedTab {
-                    case .recordFormat:
-                        recordAndFormatTab
-                    case .stabilization:
-                        stabilizationTab
-                    case .colorLUT:
-                        colorAndLUTTab
-                    case .audio:
-                        audioTab
-                    case .monitorSafety:
-                        monitorAndSafetyTab
+                    case .recordFormat: recordAndFormatTab
+                    case .stabilization: stabilizationTab
+                    case .colorLUT: colorAndLUTTab
+                    case .audio: audioTab
+                    case .monitorSafety: monitorAndSafetyTab
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -94,8 +82,7 @@ struct SettingsSheetView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                        .fontWeight(.semibold)
+                    Button("Done") { dismiss() }.fontWeight(.semibold)
                 }
             }
             .fileImporter(
@@ -119,7 +106,7 @@ struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - Tab 1: Record & Format (Open Gate 4:3 + 16:9 + All Unlocked + Codec/Bitrate/GOP)
+    // MARK: - Tab 1: Record & Format
 
     private var recordAndFormatTab: some View {
         Form {
@@ -153,18 +140,10 @@ struct SettingsSheetView: View {
                 .disabled(appState.isRecording)
 
                 HStack {
-                    Text("Sensor Readout")
+                    Text("Sensor → Writer")
                     Spacer()
-                    Text("\(appState.activeCaptureDimensions.width)×\(appState.activeCaptureDimensions.height) (\(appState.activePixelFormatLabel))")
-                        .font(.system(.callout, design: .monospaced))
-                        .foregroundColor(.secondary)
-                }
-
-                HStack {
-                    Text("Output Writer")
-                    Spacer()
-                    Text("\(appState.activeOutputDimensions.width)×\(appState.activeOutputDimensions.height)")
-                        .font(.system(.callout, design: .monospaced))
+                    Text("\(appState.activeCaptureDimensions.width)×\(appState.activeCaptureDimensions.height) → \(appState.activeOutputDimensions.width)×\(appState.activeOutputDimensions.height)")
+                        .font(.system(.caption, design: .monospaced))
                         .foregroundColor(.orange)
                 }
             }
@@ -188,12 +167,6 @@ struct SettingsSheetView: View {
                 }
                 .pickerStyle(.segmented)
                 .disabled(appState.isRecording)
-
-                if appState.codec == .hevc10Bit {
-                    Text("HEVC 10-bit (Main10) memakai pixel buffer x420 zero-copy — direkomendasikan untuk Apple Log.")
-                        .font(.caption)
-                        .foregroundColor(.cyan)
-                }
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -223,55 +196,35 @@ struct SettingsSheetView: View {
                 .disabled(appState.isRecording)
 
                 Toggle("Auto-Export ke Photos", isOn: $appState.autoExportToPhotos)
-                Text("Klip utama & sidecar .gcsv selalu tersimpan di Files app → OpenGateCam/Clips. Ekspor via Photos akan membuang file .gcsv.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
             }
 
-            Section("Slow Shutter (2 Mode)") {
-                Picker("Mode", selection: Binding(
-                    get: { appState.manualParams.slowShutterMode },
-                    set: { mode in
-                        appState.updateManualParams { $0.slowShutterMode = mode }
+            Section("Exposure, AWB & Camera Behavior") {
+                Toggle("AWB Auto-Lock saat Record", isOn: $appState.awbAutoLockOnRecord)
+                Text("Saat mode AWB aktif, White Balance otomatis terkunci begitu tombol Record ditekan agar warna tidak bergeser di tengah klip.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                Picker("Slow Shutter Method (< 1/FPS)", selection: Binding(
+                    get: { appState.manualParams.slowShutterBackend },
+                    set: { backend in
+                        appState.updateExposure { $0.slowShutterBackend = backend }
                     }
                 )) {
-                    ForEach(SlowShutterMode.allCases) { m in
-                        Text(m.label).tag(m)
+                    ForEach(SlowShutterBackend.allCases) { b in
+                        Text(b.label).tag(b)
                     }
                 }
+                Text("Otomatis aktif saat lu pilih speed lambat (1/4, 1/6, 1/8, 1/12) di menu Manual Shutter.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
 
-                if appState.manualParams.slowShutterMode == .nativeStepPrint {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Step-Print FPS (Physical Exposure)")
-                            Spacer()
-                            Text("\(Int(appState.manualParams.stepPrintFPS)) fps (1/\(Int(appState.manualParams.stepPrintFPS))s)")
-                                .font(.system(.callout, design: .monospaced))
-                                .foregroundColor(.orange)
-                        }
-                        Slider(
-                            value: Binding(
-                                get: { appState.manualParams.stepPrintFPS },
-                                set: { val in appState.updateManualParams { $0.stepPrintFPS = val } }
-                            ),
-                            in: max(2.0, appState.deviceBounds.minFrameRate)...15.0,
-                            step: 1.0
-                        )
-                        .tint(.orange)
+                Toggle("Mirror Preview Front Camera", isOn: Binding(
+                    get: { appState.mirrorFrontPreview },
+                    set: {
+                        appState.mirrorFrontPreview = $0
+                        appState.syncPipelineRenderConfig()
                     }
-                } else if appState.manualParams.slowShutterMode == .temporalBlend {
-                    Stepper(
-                        "Blend Frames (N): \(appState.manualParams.temporalBlendFrames)",
-                        value: Binding(
-                            get: { appState.manualParams.temporalBlendFrames },
-                            set: { val in appState.updateManualParams { $0.temporalBlendFrames = val } }
-                        ),
-                        in: 2...12
-                    )
-                    Text("Direkomendasikan di 2K/3K untuk suhu & RAM 4 GB optimal di iPhone 11 Pro.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
+                ))
             }
 
             Section("All Unlocked Formats (\(appState.selectedLens.focalLengthLabel) \(appState.selectedLens.label))") {
@@ -289,10 +242,8 @@ struct SettingsSheetView: View {
                                     .foregroundColor(.secondary)
                             }
                             Spacer()
-                            if appState.captureMode == .allUnlocked &&
-                               appState.selectedUnlockedFormatID == option.id {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundColor(.orange)
+                            if appState.captureMode == .allUnlocked && appState.selectedUnlockedFormatID == option.id {
+                                Image(systemName: "checkmark.circle.fill").foregroundColor(.orange)
                             }
                         }
                     }
@@ -302,11 +253,11 @@ struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - Tab 2: Stabilization (Custom Gyro-EIS + Native 16:9 ISP + Gyroflow .gcsv)
+    // MARK: - Tab 2: Stabilization & Embedded CAMM / GCSV
 
     private var stabilizationTab: some View {
         Form {
-            Section("Modul 2: Custom App Gyro-EIS (Open Gate & 16:9)") {
+            Section("Live Adaptive Gyro-EIS (Low-Latency)") {
                 Picker("Live Gyro-EIS", selection: Binding(
                     get: { appState.gyroEISLevel },
                     set: { appState.setGyroEISLevel($0) }
@@ -317,7 +268,7 @@ struct SettingsSheetView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Text("Di 3K (3072×2304) & 2K (2048×1536) Open Gate, crop 5%–15% tetap mengambil dari sensor 4032×3024 tanpa upscaling.")
+                Text("Velocity-aware adaptive SLERP: meredam getaran mikro kuat namun langsung mengikuti gerakan pan/tilt cepat tanpa delay karet.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -331,9 +282,6 @@ struct SettingsSheetView: View {
                             .font(.caption)
                             .foregroundColor(.orange)
                     }
-                    Text("ISP stabilization dinonaktifkan otomatis di 4:3 penuh agar sesi AVFoundation tidak crash. Pindah ke 16:9 untuk membukanya.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
                 } else {
                     Picker("Native ISP Mode", selection: Binding(
                         get: { appState.nativeISPStabilization },
@@ -347,21 +295,19 @@ struct SettingsSheetView: View {
                 }
             }
 
-            Section("Sidecar Gyroflow `.gcsv` v1.3") {
-                Picker("Mode .gcsv", selection: $appState.gcsvMode) {
+            Section("Embedded Gyro (`CAMM`) & Sidecar `.gcsv` v1.3") {
+                Toggle("Embed Gyro Track (CAMM) di dalam .mov", isOn: $appState.embedCAMMInContainer)
+                    .disabled(appState.isRecording)
+                Text("Menanamkan track gyro & accel (CAMM) langsung di dalam file .mov agar terbaca otomatis oleh Gyroflow tanpa file terpisah (otomatis nonaktif jika Live EIS aktif).")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                Picker("Sidecar .gcsv Mode", selection: $appState.gcsvMode) {
                     ForEach(GCSVMode.allCases) { mode in
                         Text(mode.label).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
-
-                HStack {
-                    Text("Status Sidecar Saat Ini")
-                    Spacer()
-                    Text(appState.isGCSVReady ? "READY (Akan direkam)" : "NONAKTIF")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundColor(appState.isGCSVReady ? .green : .secondary)
-                }
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -391,14 +337,15 @@ struct SettingsSheetView: View {
                     }
                 }
 
-                Picker("IMU Orientation", selection: Binding(
+                Picker("IMU Orientation (Landscape Right)", selection: Binding(
                     get: { appState.lensCalibration.orientation },
                     set: { o in appState.updateLensCalibration { $0.orientation = o } }
                 )) {
                     Text("YxZ (Default iPhone)").tag("YxZ")
+                    Text("yXZ").tag("yXZ")
+                    Text("YXz").tag("YXz")
+                    Text("yxZ").tag("yxZ")
                     Text("XYZ").tag("XYZ")
-                    Text("yXz").tag("yXz")
-                    Text("YxZ (Inverted: yxZ)").tag("yxZ")
                 }
             }
 
@@ -432,7 +379,7 @@ struct SettingsSheetView: View {
         ))
     }
 
-    // MARK: - Tab 3: Color & LUT
+    // MARK: - Tab 3: Color, Apple Log 2, Gamma Display Assist & LUT
 
     private var colorAndLUTTab: some View {
         Form {
@@ -445,6 +392,17 @@ struct SettingsSheetView: View {
                         Text(p.label).tag(p)
                     }
                 }
+
+                Toggle("Gamma Display Assist (Log → Rec.709)", isOn: Binding(
+                    get: { appState.enableGammaAssist },
+                    set: {
+                        appState.enableGammaAssist = $0
+                        appState.syncPipelineRenderConfig()
+                    }
+                ))
+                Text("Saat merekam Apple Log / Apple Log 2 tanpa LUT, viewfinder menampilkan warna Rec.709 yang natural sementara file rekaman tetap Log bersih.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
 
                 Picker("Video Metadata Tag", selection: Binding(
                     get: { appState.colorMetadata },
@@ -461,17 +419,25 @@ struct SettingsSheetView: View {
 
                 if appState.colorProfile == .appleLog2Slot {
                     HStack {
-                        Text("Apple Log 2 JSON Slot")
+                        Text("Apple Log 2 Curve")
                         Spacer()
-                        Text(appState.appleLog2SlotLoaded?.name ?? "Belum diimpor (Fallback: Gen 1)")
+                        Text(appState.appleLog2CustomSlot?.name ?? "Built-In Official (Apple Wide Gamut)")
                             .font(.caption)
-                            .foregroundColor(appState.appleLog2SlotLoaded != nil ? .green : .orange)
+                            .foregroundColor(.green)
                     }
-
-                    Button {
-                        showLog2JSONImporter = true
-                    } label: {
-                        Label("Import Konstanta Apple Log 2 (.json)", systemImage: "doc.badge.plus")
+                    HStack {
+                        Button {
+                            showLog2JSONImporter = true
+                        } label: {
+                            Label("Custom JSON Override", systemImage: "doc.badge.plus")
+                        }
+                        if appState.appleLog2CustomSlot != nil {
+                            Spacer()
+                            Button("Reset Official") {
+                                appState.resetAppleLog2ToBuiltIn()
+                            }
+                            .foregroundColor(.orange)
+                        }
                     }
                 }
             }
@@ -504,8 +470,7 @@ struct SettingsSheetView: View {
                         appState.selectSavedLUT(url: nil)
                     } label: {
                         HStack {
-                            Text("None (Matikan LUT)")
-                                .foregroundColor(.primary)
+                            Text("None (Matikan LUT)").foregroundColor(.primary)
                             Spacer()
                             if appState.activeLUT == nil {
                                 Image(systemName: "checkmark").foregroundColor(.orange)
@@ -519,23 +484,20 @@ struct SettingsSheetView: View {
                                 appState.selectSavedLUT(url: url)
                             } label: {
                                 HStack {
-                                    Text(url.deletingPathExtension().lastPathComponent)
-                                        .foregroundColor(.primary)
+                                    Text(url.deletingPathExtension().lastPathComponent).foregroundColor(.primary)
                                     Spacer()
                                     if appState.activeLUT?.fileURL == url {
                                         Text("\(appState.activeLUT?.size ?? 33)³")
                                             .font(.caption.monospaced())
                                             .foregroundColor(.orange)
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundColor(.orange)
+                                        Image(systemName: "checkmark.circle.fill").foregroundColor(.orange)
                                     }
                                 }
                             }
                             Button(role: .destructive) {
                                 appState.deleteSavedLUT(url: url)
                             } label: {
-                                Image(systemName: "trash")
-                                    .foregroundColor(.red)
+                                Image(systemName: "trash").foregroundColor(.red)
                             }
                             .buttonStyle(.borderless)
                         }
@@ -545,7 +507,7 @@ struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - Tab 4: Audio & External Mic
+    // MARK: - Tab 4: Audio
 
     private var audioTab: some View {
         Form {
@@ -553,8 +515,7 @@ struct SettingsSheetView: View {
                 HStack {
                     Text("Active Mic")
                     Spacer()
-                    Text(appState.activeAudioInputName)
-                        .foregroundColor(.orange)
+                    Text(appState.activeAudioInputName).foregroundColor(.orange)
                 }
 
                 ForEach(appState.audioInputs) { input in
@@ -565,11 +526,8 @@ struct SettingsSheetView: View {
                             Image(systemName: input.isExternal ? "cable.connector" : "iphone")
                                 .foregroundColor(input.isExternal ? .cyan : .white)
                             VStack(alignment: .leading) {
-                                Text(input.name)
-                                    .foregroundColor(.primary)
-                                Text(input.portType)
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
+                                Text(input.name).foregroundColor(.primary)
+                                Text(input.portType).font(.caption2).foregroundColor(.secondary)
                             }
                             Spacer()
                             if appState.activeAudioInputName.localizedCaseInsensitiveContains(input.name) {
@@ -589,9 +547,7 @@ struct SettingsSheetView: View {
                             HStack {
                                 Text(ds.name).foregroundColor(.primary)
                                 if let polar = ds.polarPattern {
-                                    Text("(\(polar))")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
+                                    Text("(\(polar))").font(.caption).foregroundColor(.secondary)
                                 }
                                 Spacer()
                                 if appState.selectedAudioDataSourceID == ds.id {
@@ -607,9 +563,7 @@ struct SettingsSheetView: View {
                 HStack {
                     Text("Sample Rate")
                     Spacer()
-                    Text("48.0 kHz")
-                        .font(.system(.body, design: .monospaced))
-                        .foregroundColor(.secondary)
+                    Text("48.0 kHz").font(.system(.body, design: .monospaced)).foregroundColor(.secondary)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -630,18 +584,27 @@ struct SettingsSheetView: View {
                     )
                     .tint(.orange)
                 }
-
-                Text("Hot-Plug Protection aktif: jika mic eksternal tercabut saat rekam, otomatis beralih ke mic internal tanpa memutus video.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
             }
         }
     }
 
-    // MARK: - Tab 5: Monitor & Safety
+    // MARK: - Tab 5: Monitor, Viewfinder Resolution & Safety
 
     private var monitorAndSafetyTab: some View {
         Form {
+            Section("Viewfinder Resolution (Smoothness & Thermal)") {
+                Picker("Preview Resolution", selection: $appState.viewfinderResolution) {
+                    ForEach(ViewfinderResolutionOption.allCases) { opt in
+                        Text(opt.shortLabel).tag(opt)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Text("Menurunkan resolusi viewfinder (misal 720p atau 360p) membuat preview jauh lebih smooth & dingin di iPhone 11 Pro tanpa mengurangi resolusi file rekaman.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
             Section("Scopes (320×240 Hardware Cap)") {
                 Picker("Scope Type", selection: Binding(
                     get: { appState.scopeType },
@@ -657,13 +620,10 @@ struct SettingsSheetView: View {
                 .pickerStyle(.segmented)
             }
 
-            Section("Assist Overlays (Preview Only — Never Recorded)") {
+            Section("Assist Overlays (Preview Only)") {
                 Toggle("Zebra Stripes", isOn: Binding(
                     get: { appState.enableZebra },
-                    set: {
-                        appState.enableZebra = $0
-                        appState.syncPipelineRenderConfig()
-                    }
+                    set: { appState.enableZebra = $0; appState.syncPipelineRenderConfig() }
                 ))
 
                 if appState.enableZebra {
@@ -678,10 +638,7 @@ struct SettingsSheetView: View {
                         Slider(
                             value: Binding(
                                 get: { appState.zebraThresholdPercent },
-                                set: {
-                                    appState.zebraThresholdPercent = $0
-                                    appState.syncPipelineRenderConfig()
-                                }
+                                set: { appState.zebraThresholdPercent = $0; appState.syncPipelineRenderConfig() }
                             ),
                             in: 70...100,
                             step: 5
@@ -692,19 +649,13 @@ struct SettingsSheetView: View {
 
                 Toggle("Focus Peaking", isOn: Binding(
                     get: { appState.enablePeaking },
-                    set: {
-                        appState.enablePeaking = $0
-                        appState.syncPipelineRenderConfig()
-                    }
+                    set: { appState.enablePeaking = $0; appState.syncPipelineRenderConfig() }
                 ))
 
                 if appState.enablePeaking {
                     Picker("Peaking Color", selection: Binding(
                         get: { appState.peakingColor },
-                        set: {
-                            appState.peakingColor = $0
-                            appState.syncPipelineRenderConfig()
-                        }
+                        set: { appState.peakingColor = $0; appState.syncPipelineRenderConfig() }
                     )) {
                         ForEach(FocusPeakingColor.allCases) { color in
                             Text(color.label).tag(color)
@@ -715,10 +666,7 @@ struct SettingsSheetView: View {
 
                 Toggle("False Color (Exposure IRE)", isOn: Binding(
                     get: { appState.enableFalseColor },
-                    set: {
-                        appState.enableFalseColor = $0
-                        appState.syncPipelineRenderConfig()
-                    }
+                    set: { appState.enableFalseColor = $0; appState.syncPipelineRenderConfig() }
                 ))
 
                 Picker("Frame Guides", selection: $appState.frameGuide) {
@@ -738,36 +686,25 @@ struct SettingsSheetView: View {
             Section("Thermal Guardrail (iPhone 11 Pro A13)") {
                 Toggle("Record Priority (Thermal Auto-Throttle)", isOn: Binding(
                     get: { appState.recordPriorityThrottle },
-                    set: {
-                        appState.recordPriorityThrottle = $0
-                        appState.syncPipelineRenderConfig()
-                    }
+                    set: { appState.recordPriorityThrottle = $0; appState.syncPipelineRenderConfig() }
                 ))
 
                 HStack {
                     Text("Thermal State")
                     Spacer()
                     HStack(spacing: 6) {
-                        Circle()
-                            .fill(appState.thermalLevel.color)
-                            .frame(width: 9, height: 9)
+                        Image(systemName: appState.thermalLevel.icon)
+                            .foregroundColor(appState.thermalLevel.color)
                         Text(appState.thermalLevel.rawValue)
                             .font(.system(.body, design: .monospaced))
                             .foregroundColor(appState.thermalLevel.color)
                     }
                 }
-
-                Text("Saat suhu mencapai HOT/CRIT, Waveform/Parade otomatis dinonaktifkan dan preview diturunkan ke 30 fps agar encoder AVAssetWriter bebas drop frame.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
             }
         }
     }
 
     private func formatFPSLabel(_ fps: Double) -> String {
-        if abs(fps.rounded() - fps) < 0.05 {
-            return "\(Int(fps.rounded())) fps"
-        }
-        return String(format: "%.2f fps", fps)
+        abs(fps.rounded() - fps) < 0.05 ? "\(Int(fps.rounded())) fps" : String(format: "%.2f fps", fps)
     }
 }

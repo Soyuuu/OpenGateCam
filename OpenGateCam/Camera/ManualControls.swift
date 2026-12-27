@@ -2,10 +2,9 @@ import AVFoundation
 import CoreMedia
 import Foundation
 
-// MARK: - Slow Shutter Mode (2 Modes per SPEC 6.1)
+// MARK: - Slow Shutter Backend (Used automatically when Manual Shutter is slower than 1/FPS)
 
-enum SlowShutterMode: String, CaseIterable, Identifiable, Sendable {
-    case off
+enum SlowShutterBackend: String, CaseIterable, Identifiable, Sendable {
     case nativeStepPrint
     case temporalBlend
 
@@ -13,22 +12,20 @@ enum SlowShutterMode: String, CaseIterable, Identifiable, Sendable {
 
     var label: String {
         switch self {
-        case .off: return "Off"
-        case .nativeStepPrint: return "Native Step-Print (Low FPS)"
-        case .temporalBlend: return "Temporal Frame Blend (Smooth)"
+        case .nativeStepPrint: return "Native Step-Print (Long Physical Exposure)"
+        case .temporalBlend: return "Temporal Frame Blend (Smooth Motion Blur)"
         }
     }
 
     var shortLabel: String {
         switch self {
-        case .off: return "OFF"
         case .nativeStepPrint: return "STEP"
         case .temporalBlend: return "BLEND"
         }
     }
 }
 
-// MARK: - Shutter Display Mode
+// MARK: - Shutter Display Unit
 
 enum ShutterDisplayUnit: String, CaseIterable, Identifiable, Sendable {
     case angle
@@ -44,20 +41,18 @@ enum ShutterDisplayUnit: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-// MARK: - Manual Control State Snapshot
+// MARK: - Manual Control State
 
 struct ManualControlParameters: Equatable, Sendable {
     var isExposureManual: Bool = false
     var iso: Float = 100.0
+    /// Unified shutter range: `1/4s` (0.25s) up to `1/8000s` (hardware minExposureDuration).
     var shutterSeconds: Double = 1.0 / 48.0
     var lock180ShutterAngle: Bool = false
     var exposureBiasEV: Float = 0.0
 
-    var slowShutterMode: SlowShutterMode = .off
-    /// Used in `.nativeStepPrint` (e.g., 12, 8, 6, 4, 2 fps -> 1/12s .. 1/2s).
-    var stepPrintFPS: Double = 6.0
-    /// Used in `.temporalBlend` (N = 2...12 frames blended in GPU).
-    var temporalBlendFrames: Int = 4
+    /// Backend used automatically whenever manual shutter > 1 / baseFPS (e.g. 1/4, 1/6, 1/8, 1/12).
+    var slowShutterBackend: SlowShutterBackend = .nativeStepPrint
 
     var isWBManual: Bool = false
     var wbKelvin: Float = 5000.0
@@ -65,6 +60,21 @@ struct ManualControlParameters: Equatable, Sendable {
 
     var isFocusManual: Bool = false
     var focusLensPosition: Float = 0.5
+
+    /// True whenever user manually picked a shutter slower than the current base frame duration.
+    func isSlowShutterActive(baseFPS: Double) -> Bool {
+        guard isExposureManual, !lock180ShutterAngle, baseFPS > 0 else { return false }
+        return shutterSeconds > (1.0 / baseFPS) + 0.002
+    }
+
+    /// Computes GPU temporal blend frame count N (2...12) when using Temporal Blend slow shutter.
+    func effectiveTemporalBlendFrames(baseFPS: Double) -> Int {
+        guard isSlowShutterActive(baseFPS: baseFPS), slowShutterBackend == .temporalBlend else {
+            return 1
+        }
+        let ratio = Int((shutterSeconds * baseFPS).rounded())
+        return min(max(ratio, 2), 12)
+    }
 }
 
 // MARK: - Hardware Exposure Bounds (per active format)
@@ -109,22 +119,36 @@ struct DeviceControlBounds: Equatable, Sendable {
     }
 }
 
-// MARK: - ManualControls Applicator
+// MARK: - ManualControls Applicator (Separated Fast-Path Setters for Smooth Live Sliders)
 
 enum ManualControls {
-    /// Applies ISO, Shutter, Slow Shutter (Native Step-Print), White Balance (Kelvin/Tint with strict gain clamp),
-    /// and Manual Focus to a locked `AVCaptureDevice`. Caller MUST hold `device.lockForConfiguration()`.
-    static func apply(
+    /// Applies all manual controls (used on initial setup / format switch). Caller holds `lockForConfiguration()`.
+    static func applyAll(
+        _ params: ManualControlParameters,
+        baseFPS: Double,
+        to device: AVCaptureDevice
+    ) -> Double {
+        let actualFPS = applyExposureAndFPS(params, baseFPS: baseFPS, to: device)
+        applyWhiteBalance(params, to: device)
+        applyFocus(params, to: device)
+        return actualFPS
+    }
+
+    /// Updates ONLY exposure (ISO + Shutter + automatic Slow Shutter when shutter > 1/FPS).
+    @discardableResult
+    static func applyExposureAndFPS(
         _ params: ManualControlParameters,
         baseFPS: Double,
         to device: AVCaptureDevice
     ) -> Double {
         let format = device.activeFormat
+        let isSlow = params.isSlowShutterActive(baseFPS: baseFPS)
 
-        // 1. Frame rate (base FPS vs Native Step-Print slow shutter)
+        // If slow shutter with Native Step-Print, drop sensor FPS to match requested shutter (down to 1/4s)
         let requestedFPS: Double
-        if params.slowShutterMode == .nativeStepPrint {
-            requestedFPS = max(1.0, min(baseFPS, params.stepPrintFPS))
+        if isSlow && params.slowShutterBackend == .nativeStepPrint {
+            let slowFPS = 1.0 / max(params.shutterSeconds, 0.001)
+            requestedFPS = max(1.0, min(baseFPS, slowFPS))
         } else {
             requestedFPS = baseFPS
         }
@@ -133,16 +157,14 @@ enum ManualControls {
         device.activeVideoMinFrameDuration = frameDuration
         device.activeVideoMaxFrameDuration = frameDuration
 
-        // 2. Exposure (Auto vs Manual ISO + Shutter)
         if params.isExposureManual {
             let clampedISO = min(max(params.iso, format.minISO), format.maxISO)
-
             var desiredShutter = params.shutterSeconds
-            if params.slowShutterMode == .nativeStepPrint {
-                // Full-frame exposure for authentic long-shutter motion blur
-                desiredShutter = 1.0 / max(actualFPS, 1.0)
-            } else if params.lock180ShutterAngle {
+            if params.lock180ShutterAngle {
                 desiredShutter = 1.0 / max(actualFPS * 2.0, 1.0)
+            } else if isSlow && params.slowShutterBackend == .temporalBlend {
+                // Full frame duration per exposure for smooth temporal trail accumulation
+                desiredShutter = 1.0 / max(actualFPS, 1.0)
             }
 
             let maxAllowedByFPS = 1.0 / max(actualFPS, 1.0)
@@ -156,14 +178,18 @@ enum ManualControls {
             if device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposureMode = .continuousAutoExposure
             }
-            let clampedBias = min(
-                max(params.exposureBiasEV, device.minExposureTargetBias),
-                device.maxExposureTargetBias
-            )
+            let clampedBias = min(max(params.exposureBiasEV, device.minExposureTargetBias), device.maxExposureTargetBias)
             device.setExposureTargetBias(clampedBias, completionHandler: nil)
         }
 
-        // 3. White Balance (Auto vs Kelvin/Tint with mandatory RGB gain clamping)
+        return actualFPS
+    }
+
+    /// Updates ONLY White Balance (Kelvin + Tint with strict per-channel gain clamping).
+    static func applyWhiteBalance(
+        _ params: ManualControlParameters,
+        to device: AVCaptureDevice
+    ) {
         if params.isWBManual, device.isWhiteBalanceModeSupported(.locked) {
             let clampedKelvin = min(max(params.wbKelvin, 2000.0), 10000.0)
             let clampedTint = min(max(params.wbTint, -150.0), 150.0)
@@ -182,16 +208,19 @@ enum ManualControls {
         } else if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
             device.whiteBalanceMode = .continuousAutoWhiteBalance
         }
+    }
 
-        // 4. Manual Focus (Auto-disabled on 0.5x Ultra Wide fixed focus)
+    /// Updates ONLY Focus (auto-disabled on fixed-focus Ultra Wide & Front cameras).
+    static func applyFocus(
+        _ params: ManualControlParameters,
+        to device: AVCaptureDevice
+    ) {
         if params.isFocusManual && device.isLockingFocusWithCustomLensPositionSupported {
             let clampedPos = min(max(params.focusLensPosition, 0.0), 1.0)
             device.setFocusModeLocked(lensPosition: clampedPos, completionHandler: nil)
         } else if device.isFocusModeSupported(.continuousAutoFocus) {
             device.focusMode = .continuousAutoFocus
         }
-
-        return actualFPS
     }
 
     static func kelvinAndTint(from device: AVCaptureDevice) -> (kelvin: Float, tint: Float) {
