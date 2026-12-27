@@ -437,7 +437,9 @@ final class VideoWriter {
         }
 
         let isoDate = ISO8601DateFormatter().string(from: Date())
-        let softwareStr = "OpenGateCam | \(meta.codecDetail) | \(meta.gammaDetail)"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "8"
+        let softwareStr = "OpenGateCam v\(ver) (\(build)) | \(meta.codecDetail) | \(meta.gammaDetail)"
         let artistStr = "Apple iPhone 11 Pro (\(meta.lensDetail))"
         let albumStr = "\(meta.gammaDetail) • \(meta.colorSpaceDetail)"
 

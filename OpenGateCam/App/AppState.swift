@@ -1675,6 +1675,18 @@ final class AppState: ObservableObject {
         }
     }
 
+    static var appShortVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+    }
+
+    static var appBuildNumber: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "8"
+    }
+
+    static var appVersionDisplay: String {
+        "v\(appShortVersion) (Build \(appBuildNumber))"
+    }
+
     static func formatStorageDuration(_ duration: TimeInterval) -> String {
         let total = max(0, Int(duration))
         let hours = total / 3600

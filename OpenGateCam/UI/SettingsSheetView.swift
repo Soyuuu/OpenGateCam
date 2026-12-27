@@ -60,6 +60,21 @@ struct SettingsSheetView: View {
                         .buttonStyle(.plain)
                     }
                     Spacer()
+
+                    // Current App Version Badge in Settings Sidebar
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("OpenGateCam")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.white.opacity(0.85))
+                        Text(AppState.appVersionDisplay)
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.orange)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.05))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
                 .padding(10)
                 .frame(width: 160)
@@ -776,6 +791,23 @@ struct SettingsSheetView: View {
                             .font(.system(.body, design: .monospaced))
                             .foregroundColor(appState.thermalLevel.color)
                     }
+                }
+            }
+
+            Section("About OpenGateCam") {
+                HStack {
+                    Text("Version")
+                    Spacer()
+                    Text(AppState.appVersionDisplay)
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundColor(.orange)
+                }
+                HStack {
+                    Text("Target Hardware")
+                    Spacer()
+                    Text("iPhone 11 Pro (A13 • iOS 17+)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
             }
         }
