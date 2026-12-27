@@ -1,0 +1,176 @@
+import AVFoundation
+import Foundation
+import Photos
+
+// MARK: - Container Format
+
+enum VideoContainerOption: String, CaseIterable, Identifiable, Sendable {
+    case mov
+    case mp4
+
+    var id: String { rawValue }
+
+    var fileExtension: String { rawValue }
+
+    var label: String {
+        rawValue.uppercased()
+    }
+
+    var avFileType: AVFileType {
+        switch self {
+        case .mov: return .mov
+        case .mp4: return .mp4
+        }
+    }
+}
+
+// MARK: - Clip Descriptor
+
+struct ClipDescriptor: Sendable {
+    let index: Int
+    let baseName: String
+    let videoURL: URL
+    let sidecarGCSVURL: URL
+
+    var fileName: String {
+        videoURL.lastPathComponent
+    }
+}
+
+// MARK: - ClipStore Error
+
+enum ClipStoreError: LocalizedError {
+    case photosPermissionDenied
+
+    var errorDescription: String? {
+        switch self {
+        case .photosPermissionDenied:
+            return "Izin Photos ditolak. Klip tetap tersimpan aman di Files app → OpenGateCam/Clips."
+        }
+    }
+}
+
+// MARK: - ClipStore (Documents/Clips/CLIP_XXXX + Photos Export)
+
+final class ClipStore {
+    let clipsDirectoryURL: URL
+
+    private let lock = NSLock()
+    private var nextClipIndex: Int = 1
+
+    init() {
+        let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        self.clipsDirectoryURL = documentsURL.appendingPathComponent("Clips", isDirectory: true)
+        ensureClipsDirectoryExists()
+        self.nextClipIndex = scanNextAvailableIndex()
+    }
+
+    private func ensureClipsDirectoryExists() {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: clipsDirectoryURL.path) {
+            try? fm.createDirectory(at: clipsDirectoryURL, withIntermediateDirectories: true)
+        }
+    }
+
+    private func scanNextAvailableIndex() -> Int {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: clipsDirectoryURL.path) else {
+            return 1
+        }
+
+        var highest = 0
+        for name in entries {
+            let base = (name as NSString).deletingPathExtension
+            guard base.hasPrefix("CLIP_") else { continue }
+            let suffix = base.dropFirst(5)
+            if let number = Int(suffix), number > highest {
+                highest = number
+            }
+        }
+        return highest + 1
+    }
+
+    func peekNextClipBaseName() -> String {
+        lock.lock()
+        let idx = nextClipIndex
+        lock.unlock()
+        return Self.formatClipBaseName(idx)
+    }
+
+    func allocateNextClip(container: VideoContainerOption) -> ClipDescriptor {
+        lock.lock()
+        defer { lock.unlock() }
+
+        ensureClipsDirectoryExists()
+
+        // Guard against any externally added files in Documents/Clips/
+        var candidate = nextClipIndex
+        while true {
+            let base = Self.formatClipBaseName(candidate)
+            let videoURL = clipsDirectoryURL.appendingPathComponent("\(base).\(container.fileExtension)")
+            let gcsvURL = clipsDirectoryURL.appendingPathComponent("\(base).gcsv")
+            if !FileManager.default.fileExists(atPath: videoURL.path) &&
+               !FileManager.default.fileExists(atPath: gcsvURL.path) {
+                nextClipIndex = candidate + 1
+                return ClipDescriptor(
+                    index: candidate,
+                    baseName: base,
+                    videoURL: videoURL,
+                    sidecarGCSVURL: gcsvURL
+                )
+            }
+            candidate += 1
+        }
+    }
+
+    func removeEmptyClipIfNeeded(at url: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return }
+        if let attrs = try? fm.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? NSNumber,
+           size.int64Value == 0 {
+            try? fm.removeItem(at: url)
+        }
+    }
+
+    // MARK: - Storage Estimation (volumeAvailableCapacityForImportantUsageKey)
+
+    func availableStorageBytes() -> Int64? {
+        let values = try? clipsDirectoryURL.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey]
+        )
+        return values?.volumeAvailableCapacityForImportantUsage
+    }
+
+    func estimatedRemainingDuration(bitrateMbps: Double) -> TimeInterval? {
+        guard let available = availableStorageBytes(), bitrateMbps > 0 else { return nil }
+        // Reserve 250 MB headroom for OS stability
+        let safetyReserve: Int64 = 250 * 1024 * 1024
+        let usableBytes = max(0, available - safetyReserve)
+        let bytesPerSecond = (bitrateMbps * 1_000_000.0) / 8.0
+        guard bytesPerSecond > 0 else { return nil }
+        return Double(usableBytes) / bytesPerSecond
+    }
+
+    // MARK: - Optional Photos Export
+
+    func exportToPhotos(videoURL: URL) async -> Result<Void, Error> {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            return .failure(ClipStoreError.photosPermissionDenied)
+        }
+
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: videoURL)
+            }
+            return .success(())
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private static func formatClipBaseName(_ index: Int) -> String {
+        String(format: "CLIP_%04d", index)
+    }
+}

@@ -1,0 +1,18 @@
+# Xcode & Build
+build/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+*.ipa
+Payload/
+*.xcuserstate
+xcuserdata/
+
+# macOS / Windows OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# SwiftPM / Misc
+.build/
+.swiftpm/
