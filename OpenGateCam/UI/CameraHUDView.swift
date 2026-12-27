@@ -1159,13 +1159,23 @@ struct CameraHUDView: View {
         }
     }
 
-    // MARK: Panel 10 — Monitor Assist & Frame Guides on Right Side
+    // MARK: Panel 10 — Monitor Assist, Scope/EV Toggles & Frame Guides on Right Side
 
     private var assistGuidesRightPanel: some View {
-        VStack(spacing: 6) {
-            Text("ASSIST")
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
+        VStack(spacing: 5) {
+            Text("MONITOR")
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                 .foregroundColor(.white.opacity(0.6))
+
+            HStack(spacing: 4) {
+                panelChip(title: "SCOPE", isSelected: appState.showMonitorScope, activeColor: bmBlue) {
+                    appState.showMonitorScope.toggle()
+                    appState.syncPipelineRenderConfig()
+                }
+                panelChip(title: "EV MTR", isSelected: appState.showEVMeter, activeColor: .green) {
+                    appState.showEVMeter.toggle()
+                }
+            }
 
             panelChip(title: "GDA 709", isSelected: appState.enableGammaAssist, activeColor: .yellow) {
                 appState.enableGammaAssist.toggle()
@@ -1184,25 +1194,46 @@ struct CameraHUDView: View {
                 appState.syncPipelineRenderConfig()
             }
 
-            Divider().frame(width: 72).background(Color.white.opacity(0.2))
+            Divider().frame(width: 96).background(Color.white.opacity(0.2))
 
-            ForEach(FrameGuideOption.allCases) { g in
-                panelChip(title: g.shortLabel, isSelected: appState.frameGuide == g, activeColor: bmBlue) {
-                    appState.frameGuide = g
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 4) {
+                ForEach(FrameGuideOption.allCases) { g in
+                    Button {
+                        appState.frameGuide = g
+                    } label: {
+                        Text(g.shortLabel)
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity, minHeight: 22)
+                            .background(appState.frameGuide == g ? bmBlue : Color.white.opacity(0.14))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    .buttonStyle(.plain)
                 }
             }
+            .frame(width: 112)
         }
     }
 
-    // MARK: Panel 11 — Audio Input Quick Picker on Right Side
+    // MARK: Panel 11 — Audio Input Quick Picker (Includes All Mics Stereo/Omni)
 
     private var audioQuickRightPanel: some View {
         VStack(spacing: 6) {
             Text("AUDIO IN")
                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                 .foregroundColor(.white.opacity(0.6))
+
+            panelChip(
+                title: "ALL MICS",
+                isSelected: appState.isAllMicsAudioMode,
+                activeColor: .cyan
+            ) {
+                appState.selectAllMicsAudio()
+            }
+
             ForEach(appState.audioInputs) { input in
-                let isSel = appState.activeAudioInputName.localizedCaseInsensitiveContains(input.name)
+                let isSel = !appState.isAllMicsAudioMode &&
+                    appState.activeAudioInputName.localizedCaseInsensitiveContains(input.name)
                 panelChip(title: input.name, isSelected: isSel, activeColor: bmBlue) {
                     appState.selectAudioInput(uid: input.id)
                 }
@@ -1229,20 +1260,31 @@ struct CameraHUDView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Bottom Blackmagic Strip
+    // MARK: - Bottom Blackmagic Strip (EV Meter + Scopes | Internal Storage | Stereo Audio VU)
 
     private var bottomBlackmagicBar: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            ScopesOverlayView(
-                scopeType: appState.scopeType,
-                data: appState.scopeData,
-                profileLabel: appState.isGammaAssistCurrentlyActive
-                    ? "\(appState.colorProfile.shortLabel) (709)"
-                    : appState.colorProfile.shortLabel
-            ) {
-                appState.scopeType = appState.scopeType.next
-                appState.syncPipelineRenderConfig()
+            VStack(alignment: .leading, spacing: 4) {
+                if appState.showEVMeter {
+                    EVMeterBarView(evOffset: appState.liveExposureOffsetEV)
+                }
+                if appState.showMonitorScope {
+                    ScopesOverlayView(
+                        scopeType: appState.scopeType,
+                        data: appState.scopeData,
+                        profileLabel: appState.isGammaAssistCurrentlyActive
+                            ? "\(appState.colorProfile.shortLabel) (709)"
+                            : appState.colorProfile.shortLabel
+                    ) {
+                        appState.scopeType = appState.scopeType.next
+                        if appState.scopeType == .off {
+                            appState.scopeType = .histogram
+                        }
+                        appState.syncPipelineRenderConfig()
+                    }
+                }
             }
+            .frame(minWidth: 126, alignment: .leading)
 
             Spacer(minLength: 4)
 

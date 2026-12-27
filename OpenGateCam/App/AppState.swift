@@ -134,9 +134,12 @@ private struct PersistedAppSettings: Codable {
     var autoExportToPhotos: Bool
 
     var audioGainTrimDB: Float
+    var preferAllMicsAudio: Bool?
 
     var viewfinderResolutionRaw: String
     var scopeTypeRaw: String
+    var showMonitorScope: Bool?
+    var showEVMeter: Bool?
     var enableZebra: Bool
     var zebraThresholdPercent: Double
     var enablePeaking: Bool
@@ -224,11 +227,16 @@ final class AppState: ObservableObject {
     @Published var activeAudioInputName: String = "iPhone Microphone"
     @Published var audioDataSources: [AudioDataSourceOption] = []
     @Published var selectedAudioDataSourceID: Int?
+    @Published var isAllMicsAudioMode: Bool = false
+    @Published var supportedPolarPatterns: [String] = []
+    @Published var selectedPolarPattern: String?
     @Published var audioGainTrimDB: Float = 0.0
     @Published var audioMeterLevels: AudioMeterLevels = .silence
 
     // MARK: - Monitoring, Viewfinder Resolution & Thermal Safety
     @Published var viewfinderResolution: ViewfinderResolutionOption = .p720
+    @Published var showMonitorScope: Bool = true
+    @Published var showEVMeter: Bool = true
     @Published var scopeType: ScopeType = .histogram
     @Published var scopeData: ScopeFrameData = .empty
     @Published var enableZebra: Bool = false
@@ -250,6 +258,7 @@ final class AppState: ObservableObject {
 
     @Published var liveISO: Float = 100
     @Published var liveShutterSeconds: Double = 1.0 / 48.0
+    @Published var liveExposureOffsetEV: Float = 0.0
     @Published var liveWBKelvin: Float = 5000
     @Published var liveWBTint: Float = 0
     @Published var liveFocusPosition: Float = 0.5
@@ -392,8 +401,11 @@ final class AppState: ObservableObject {
             gopLengthRaw: gopLength.rawValue,
             autoExportToPhotos: autoExportToPhotos,
             audioGainTrimDB: audioGainTrimDB,
+            preferAllMicsAudio: isAllMicsAudioMode,
             viewfinderResolutionRaw: viewfinderResolution.rawValue,
             scopeTypeRaw: scopeType.rawValue,
+            showMonitorScope: showMonitorScope,
+            showEVMeter: showEVMeter,
             enableZebra: enableZebra,
             zebraThresholdPercent: zebraThresholdPercent,
             enablePeaking: enablePeaking,
@@ -480,9 +492,12 @@ final class AppState: ObservableObject {
         autoExportToPhotos = saved.autoExportToPhotos
 
         audioGainTrimDB = saved.audioGainTrimDB
+        if let allMics = saved.preferAllMicsAudio { isAllMicsAudioMode = allMics }
 
         if let vf = ViewfinderResolutionOption(rawValue: saved.viewfinderResolutionRaw) { viewfinderResolution = vf }
         if let st = ScopeType(rawValue: saved.scopeTypeRaw) { scopeType = st }
+        if let showScope = saved.showMonitorScope { showMonitorScope = showScope }
+        if let showEV = saved.showEVMeter { showEVMeter = showEV }
         enableZebra = saved.enableZebra
         zebraThresholdPercent = saved.zebraThresholdPercent
         enablePeaking = saved.enablePeaking
@@ -607,6 +622,7 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 self.liveISO = telemetry.iso
                 self.liveShutterSeconds = telemetry.shutterSeconds
+                self.liveExposureOffsetEV = telemetry.exposureTargetOffsetEV
                 self.liveWBKelvin = telemetry.wbKelvin
                 self.liveWBTint = telemetry.wbTint
                 self.liveFocusPosition = telemetry.focusPosition
@@ -626,14 +642,17 @@ final class AppState: ObservableObject {
             }
         }
 
-        audio.onRouteChanged = { [weak self] inputs, activeName, dataSources, selectedDS, hotPlugWarn in
+        audio.onRouteChanged = { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.audioInputs = inputs
-                self.activeAudioInputName = activeName
-                self.audioDataSources = dataSources
-                self.selectedAudioDataSourceID = selectedDS
-                if let warn = hotPlugWarn {
+                self.audioInputs = snapshot.inputs
+                self.activeAudioInputName = snapshot.activeDisplayName
+                self.audioDataSources = snapshot.dataSources
+                self.selectedAudioDataSourceID = snapshot.selectedDataSourceID
+                self.isAllMicsAudioMode = snapshot.isAllMicsMode
+                self.supportedPolarPatterns = snapshot.supportedPolarPatterns
+                self.selectedPolarPattern = snapshot.selectedPolarPattern
+                if let warn = snapshot.hotPlugWarning {
                     self.showTemporaryWarning(warn)
                 }
             }
@@ -661,6 +680,7 @@ final class AppState: ObservableObject {
                 let orient = self.currentInterfaceOrientation()
                 self.cameraEngine.updateInterfaceOrientation(orient)
                 self.gyroEISController.setInterfaceOrientation(orient)
+                self.audioManager.updateInterfaceOrientation(orient)
             }
             .store(in: &cancellables)
     }
@@ -689,9 +709,14 @@ final class AppState: ObservableObject {
         }
 
         permissionState = .authorized
+        let orient = currentInterfaceOrientation()
         audioManager.configureSession(sampleRate: 48_000)
+        audioManager.updateInterfaceOrientation(orient)
         audioManager.setGainTrimDB(audioGainTrimDB)
-        gyroEISController.setInterfaceOrientation(currentInterfaceOrientation())
+        if isAllMicsAudioMode {
+            audioManager.selectAllMicsAutoStereo()
+        }
+        gyroEISController.setInterfaceOrientation(orient)
         gyroEISController.startUpdates()
         startCameraSession()
     }
@@ -1301,9 +1326,14 @@ final class AppState: ObservableObject {
         let logConst = LogProfiles.activeConstants(for: colorProfile)
         let blendN = manualParams.effectiveTemporalBlendFrames(baseFPS: targetFPS)
 
-        let effectiveScope: ScopeType = (recordPriorityThrottle && thermalLevel.shouldThrottle && scopeType != .histogram)
-            ? .off
-            : scopeType
+        let effectiveScope: ScopeType
+        if !showMonitorScope {
+            effectiveScope = .off
+        } else if recordPriorityThrottle && thermalLevel.shouldThrottle && scopeType != .histogram {
+            effectiveScope = .off
+        } else {
+            effectiveScope = scopeType
+        }
         metalPipeline.scopesEngine.setScopeType(effectiveScope)
 
         metalPipeline.updateConfig { cfg in
@@ -1336,8 +1366,10 @@ final class AppState: ObservableObject {
         refreshClipAndStorageInfo()
     }
 
+    func selectAllMicsAudio() { audioManager.selectAllMicsAutoStereo() }
     func selectAudioInput(uid: String) { audioManager.selectInput(uid: uid) }
     func selectAudioDataSource(id: Int) { audioManager.selectDataSource(id: id) }
+    func selectAudioPolarPattern(rawValue: String) { audioManager.selectPolarPattern(rawValue: rawValue) }
     func setAudioGainTrim(_ db: Float) {
         audioGainTrimDB = db
         audioManager.setGainTrimDB(db)
@@ -1362,6 +1394,12 @@ final class AppState: ObservableObject {
         let shouldLogGCSV = gcsvMode.shouldRecord(liveEISActive: gyroEISLevel.isActive)
         let isLandscapeLeft = currentInterfaceOrientation() == .landscapeLeft
 
+        let fileMeta = buildVideoFileMetadata(
+            clip: clip,
+            outputDimensions: outDims,
+            willLogGCSV: shouldLogGCSV
+        )
+
         let config = VideoWriterConfiguration(
             clip: clip,
             fileType: container.avFileType,
@@ -1372,6 +1410,7 @@ final class AppState: ObservableObject {
             gopLength: gopLength,
             targetFPS: targetFPS,
             colorMetadata: colorMetadata,
+            fileMetadata: fileMeta,
             recommendedAudioSettings: cameraEngine.recommendedAudioSettings(for: container.avFileType)
         )
 
@@ -1497,6 +1536,47 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - Timers & Formatters
+
+    private func buildVideoFileMetadata(
+        clip: ClipDescriptor,
+        outputDimensions: CMVideoDimensions,
+        willLogGCSV: Bool
+    ) -> VideoFileMetadata {
+        let codecDetail = "\(codec.label) \(Int(bitrateMbps)) Mbps GOP \(gopLength.rawValue)"
+        let colorSpaceDetail: String
+        let gammaDetail: String
+        switch colorProfile {
+        case .rec709:
+            colorSpaceDetail = "\(activeColorSpaceName) (Tag: \(colorMetadata.label))"
+            gammaDetail = "Rec.709 Gamma"
+        case .appleLogGen1:
+            colorSpaceDetail = "Rec.2020 Gamut (Tag: \(colorMetadata.label))"
+            gammaDetail = "Apple Log Gen 1 OETF"
+        case .appleLog2Slot:
+            colorSpaceDetail = "Apple Wide Gamut (Tag: \(colorMetadata.label))"
+            gammaDetail = "Apple Log 2 OETF"
+        }
+
+        let lensDetail = "\(selectedLens.fullName) @ \(effectiveFocalLengthLabel)"
+        let curISO = Int((manualParams.isExposureManual ? manualParams.iso : liveISO).rounded())
+        let curWB = Int((manualParams.isWBManual ? manualParams.wbKelvin : liveWBKelvin).rounded())
+        let curTint = Int((manualParams.isWBManual ? manualParams.wbTint : liveWBTint).rounded())
+        let lutDesc = (lutMode == .burnIn && activeLUT != nil) ? "Burn-In (\(activeLUT!.title))" : "Clean"
+        let fpsStr = abs(targetFPS.rounded() - targetFPS) < 0.05 ? "\(Int(targetFPS.rounded()))" : String(format: "%.2f", targetFPS)
+
+        let exposureSummary = "\(outputDimensions.width)x\(outputDimensions.height) @ \(fpsStr)fps | ISO \(curISO) | Shutter \(formattedShutterReadout) | WB \(curWB)K Tint \(curTint)"
+        let fullComment = "Codec: \(codecDetail) | Color Space: \(colorSpaceDetail) | Gamma: \(gammaDetail) | LUT: \(lutDesc) | Lens: \(lensDetail) | \(exposureSummary) | EIS: \(gyroEISLevel.label) | GCSV: \(willLogGCSV ? "Yes" : "No") | Mic: \(activeAudioInputName)"
+
+        return VideoFileMetadata(
+            title: "\(clip.baseName) — \(captureMode.displayTitle)",
+            codecDetail: codecDetail,
+            colorSpaceDetail: colorSpaceDetail,
+            gammaDetail: gammaDetail,
+            lensDetail: lensDetail,
+            exposureSummary: exposureSummary,
+            fullComment: fullComment
+        )
+    }
 
     private func startRecordingTimer() {
         recordingTimer?.invalidate()

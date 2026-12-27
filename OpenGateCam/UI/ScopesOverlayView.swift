@@ -283,3 +283,110 @@ struct ScopesOverlayView: View {
         }
     }
 }
+
+// MARK: - Live Hardware EV Light Meter Bar (Near Monitor Scope, -3 .. 0 .. +3 EV)
+
+struct EVMeterBarView: View {
+    let evOffset: Float
+
+    private var clampedEV: Float {
+        min(max(evOffset, -3.0), 3.0)
+    }
+
+    private var meterColor: Color {
+        let absEV = abs(evOffset)
+        if absEV >= 1.8 { return .red }
+        if absEV >= 0.8 { return .yellow }
+        return Color(red: 0.25, green: 0.92, blue: 0.35)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Text("EV")
+                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.65))
+                Text(String(format: "%+.1f", evOffset))
+                    .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+                    .foregroundColor(meterColor)
+                Spacer(minLength: 0)
+                if abs(evOffset) >= 2.0 {
+                    Text(evOffset > 0 ? "OVER" : "UNDER")
+                        .font(.system(size: 7.5, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.red)
+                }
+            }
+            .frame(width: 126)
+
+            // Scale ticks (-3, -2, -1, 0, +1, +2, +3) with live moving needle
+            GeometryReader { geo in
+                let w = geo.size.width
+                let normalized = CGFloat((clampedEV + 3.0) / 6.0)
+                let needleX = max(2, min(w - 2, w * normalized))
+                let centerX = w * 0.5
+
+                ZStack(alignment: .leading) {
+                    // Track baseline
+                    Rectangle()
+                        .fill(Color.white.opacity(0.18))
+                        .frame(height: 2)
+                        .offset(y: 0)
+
+                    // Offset fill from center (0 EV) to current reading
+                    let fillX = min(centerX, needleX)
+                    let fillW = abs(needleX - centerX)
+                    Rectangle()
+                        .fill(meterColor.opacity(0.85))
+                        .frame(width: max(1, fillW), height: 3.5)
+                        .offset(x: fillX)
+
+                    // Major & minor ticks (-3 .. +3)
+                    HStack(spacing: 0) {
+                        ForEach(0..<13, id: \.self) { idx in
+                            let isCenter = (idx == 6)
+                            let isMajor = (idx % 2 == 0)
+                            Rectangle()
+                                .fill(isCenter ? Color.white : Color.white.opacity(isMajor ? 0.55 : 0.25))
+                                .frame(width: isCenter ? 1.4 : 0.8, height: isCenter ? 9 : (isMajor ? 6 : 4))
+                            if idx < 12 { Spacer(minLength: 0) }
+                        }
+                    }
+
+                    // Live pointer marker
+                    Rectangle()
+                        .fill(meterColor)
+                        .frame(width: 2.5, height: 10)
+                        .offset(x: needleX - 1.25)
+                }
+            }
+            .frame(width: 126, height: 11)
+
+            HStack {
+                Text("-3")
+                Spacer()
+                Text("-2")
+                Spacer()
+                Text("-1")
+                Spacer()
+                Text("0").foregroundColor(.white)
+                Spacer()
+                Text("+1")
+                Spacer()
+                Text("+2")
+                Spacer()
+                Text("+3")
+            }
+            .font(.system(size: 7, weight: .semibold, design: .monospaced))
+            .foregroundColor(.white.opacity(0.55))
+            .frame(width: 126)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(Color.black.opacity(0.58))
+        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+        )
+    }
+}

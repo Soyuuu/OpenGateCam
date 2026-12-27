@@ -27,6 +27,7 @@ struct CameraConfigurationSnapshot: Sendable {
 struct CameraTelemetry: Sendable {
     let iso: Float
     let shutterSeconds: Double
+    let exposureTargetOffsetEV: Float
     let wbKelvin: Float
     let wbTint: Float
     let focusPosition: Float
@@ -688,6 +689,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
         let telemetry = CameraTelemetry(
             iso: device.iso,
             shutterSeconds: CMTimeGetSeconds(device.exposureDuration),
+            exposureTargetOffsetEV: device.exposureTargetOffset,
             wbKelvin: wb.kelvin,
             wbTint: wb.tint,
             focusPosition: device.lensPosition,

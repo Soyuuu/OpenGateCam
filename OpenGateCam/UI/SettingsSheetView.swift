@@ -510,11 +510,32 @@ struct SettingsSheetView: View {
 
     private var audioTab: some View {
         Form {
-            Section("Input Route (Lightning / USB / Built-In / BT)") {
+            Section("Input Route (All Mics Stereo / Lightning / USB / BT)") {
                 HStack {
                     Text("Active Mic")
                     Spacer()
                     Text(appState.activeAudioInputName).foregroundColor(.orange)
+                }
+
+                // Multi-Mic Auto Stereo / Omni option across built-in iPhone 11 Pro mic array
+                Button {
+                    appState.selectAllMicsAudio()
+                } label: {
+                    HStack {
+                        Image(systemName: "waveform.circle.fill")
+                            .foregroundColor(.cyan)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("All Built-In Mics (Auto Stereo / Omni)")
+                                .foregroundColor(.primary)
+                            Text("Menggabungkan array mikrofon iPhone 11 Pro menjadi stereo landscape")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        if appState.isAllMicsAudioMode {
+                            Image(systemName: "checkmark.circle.fill").foregroundColor(.cyan)
+                        }
+                    }
                 }
 
                 ForEach(appState.audioInputs) { input in
@@ -529,7 +550,8 @@ struct SettingsSheetView: View {
                                 Text(input.portType).font(.caption2).foregroundColor(.secondary)
                             }
                             Spacer()
-                            if appState.activeAudioInputName.localizedCaseInsensitiveContains(input.name) {
+                            if !appState.isAllMicsAudioMode &&
+                               appState.activeAudioInputName.localizedCaseInsensitiveContains(input.name) {
                                 Image(systemName: "checkmark").foregroundColor(.orange)
                             }
                         }
@@ -538,7 +560,7 @@ struct SettingsSheetView: View {
             }
 
             if !appState.audioDataSources.isEmpty {
-                Section("Built-In Mic Data Source & Polar Pattern") {
+                Section("Built-In Mic Position & Polar Pattern") {
                     ForEach(appState.audioDataSources) { ds in
                         Button {
                             appState.selectAudioDataSource(id: ds.id)
@@ -549,9 +571,20 @@ struct SettingsSheetView: View {
                                     Text("(\(polar))").font(.caption).foregroundColor(.secondary)
                                 }
                                 Spacer()
-                                if appState.selectedAudioDataSourceID == ds.id {
+                                if !appState.isAllMicsAudioMode && appState.selectedAudioDataSourceID == ds.id {
                                     Image(systemName: "checkmark").foregroundColor(.orange)
                                 }
+                            }
+                        }
+                    }
+
+                    if !appState.supportedPolarPatterns.isEmpty {
+                        Picker("Polar Pattern", selection: Binding(
+                            get: { appState.selectedPolarPattern ?? appState.supportedPolarPatterns.first ?? "" },
+                            set: { appState.selectAudioPolarPattern(rawValue: $0) }
+                        )) {
+                            ForEach(appState.supportedPolarPatterns, id: \.self) { pattern in
+                                Text(pattern).tag(pattern)
                             }
                         }
                     }
@@ -637,19 +670,31 @@ struct SettingsSheetView: View {
                     .foregroundColor(.secondary)
             }
 
-            Section("Scopes (320×240 Hardware Cap)") {
-                Picker("Scope Type", selection: Binding(
-                    get: { appState.scopeType },
+            Section("Monitor Scope & EV Metering") {
+                Toggle("Tampilkan Monitor Scope", isOn: Binding(
+                    get: { appState.showMonitorScope },
                     set: {
-                        appState.scopeType = $0
+                        appState.showMonitorScope = $0
                         appState.syncPipelineRenderConfig()
                     }
-                )) {
-                    ForEach(ScopeType.allCases) { s in
-                        Text(s.label).tag(s)
+                ))
+
+                if appState.showMonitorScope {
+                    Picker("Scope Type", selection: Binding(
+                        get: { appState.scopeType == .off ? .histogram : appState.scopeType },
+                        set: {
+                            appState.scopeType = $0
+                            appState.syncPipelineRenderConfig()
+                        }
+                    )) {
+                        ForEach([ScopeType.histogram, .waveform, .rgbParade]) { s in
+                            Text(s.label).tag(s)
+                        }
                     }
+                    .pickerStyle(.segmented)
                 }
-                .pickerStyle(.segmented)
+
+                Toggle("Tampilkan EV Light Meter (-3..+3 EV)", isOn: $appState.showEVMeter)
             }
 
             Section("Assist Overlays (Preview Only)") {

@@ -60,6 +60,18 @@ enum GOPLengthOption: Int, CaseIterable, Identifiable, Sendable {
     }
 }
 
+// MARK: - Rich File Metadata (Readable in Windows Properties, MediaInfo, QuickTime & DaVinci Resolve)
+
+struct VideoFileMetadata: Sendable {
+    let title: String
+    let codecDetail: String
+    let colorSpaceDetail: String
+    let gammaDetail: String
+    let lensDetail: String
+    let exposureSummary: String
+    let fullComment: String
+}
+
 // MARK: - Writer Configuration
 
 struct VideoWriterConfiguration {
@@ -72,6 +84,7 @@ struct VideoWriterConfiguration {
     let gopLength: GOPLengthOption
     let targetFPS: Double
     let colorMetadata: ColorMetadataTag
+    let fileMetadata: VideoFileMetadata
     let recommendedAudioSettings: [String: Any]?
 }
 
@@ -148,6 +161,10 @@ final class VideoWriter {
         }
 
         let writer = try AVAssetWriter(outputURL: configuration.clip.videoURL, fileType: configuration.fileType)
+        writer.metadata = Self.buildAssetMetadata(
+            from: configuration.fileMetadata,
+            fileType: configuration.fileType
+        )
 
         let averageBitRate = Int(configuration.bitrateMbps * 1_000_000.0)
         var compressionProperties: [String: Any] = [
@@ -391,6 +408,51 @@ final class VideoWriter {
                 }
             }
         }
+    }
+
+    private static func buildAssetMetadata(
+        from meta: VideoFileMetadata,
+        fileType: AVFileType
+    ) -> [AVMetadataItem] {
+        func makeItem(_ identifier: AVMetadataIdentifier, value: String) -> AVMutableMetadataItem {
+            let item = AVMutableMetadataItem()
+            item.identifier = identifier
+            item.value = value as NSString
+            item.dataType = kCMMetadataBaseDataType_UTF8 as String
+            return item
+        }
+
+        let isoDate = ISO8601DateFormatter().string(from: Date())
+        let softwareStr = "OpenGateCam iOS | \(meta.codecDetail) | \(meta.gammaDetail)"
+
+        var items: [AVMetadataItem] = [
+            makeItem(.commonIdentifierTitle, value: meta.title),
+            makeItem(.commonIdentifierDescription, value: meta.fullComment),
+            makeItem(.commonIdentifierSoftware, value: softwareStr),
+            makeItem(.commonIdentifierMake, value: "Apple"),
+            makeItem(.commonIdentifierModel, value: "iPhone 11 Pro (\(meta.lensDetail))"),
+            makeItem(.commonIdentifierCreationDate, value: isoDate)
+        ]
+
+        if fileType == .mov {
+            items.append(contentsOf: [
+                makeItem(.quickTimeMetadataComment, value: meta.fullComment),
+                makeItem(.quickTimeMetadataDescription, value: meta.fullComment),
+                makeItem(.quickTimeMetadataSoftware, value: softwareStr),
+                makeItem(.quickTimeMetadataMake, value: "Apple"),
+                makeItem(.quickTimeMetadataModel, value: "iPhone 11 Pro"),
+                makeItem(.quickTimeUserDataComment, value: meta.fullComment)
+            ])
+        } else {
+            // MP4 iTunes/ISO atoms (read directly by Windows Explorer Properties -> Details -> Comments & MediaInfo!)
+            items.append(contentsOf: [
+                makeItem(.iTunesMetadataUserComment, value: meta.fullComment),
+                makeItem(.iTunesMetadataDescription, value: meta.fullComment),
+                makeItem(.iTunesMetadataEncodingTool, value: softwareStr)
+            ])
+        }
+
+        return items
     }
 
     private static func fallbackAudioSettings() -> [String: Any] {

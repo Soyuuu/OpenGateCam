@@ -3,6 +3,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import QuartzCore
+import UIKit
 
 // MARK: - Audio Input & Data Source Descriptors
 
@@ -17,6 +18,7 @@ struct AudioDataSourceOption: Identifiable, Hashable, Sendable {
     let id: Int // dataSourceID.intValue
     let name: String
     let polarPattern: String?
+    let supportedPolarPatterns: [String]
 }
 
 struct AudioMeterLevels: Equatable, Sendable {
@@ -35,16 +37,29 @@ struct AudioMeterLevels: Equatable, Sendable {
     )
 }
 
-// MARK: - AudioManager (Route Picker + Hot-Plug Protection + vDSP Stereo RMS/Peak)
+struct AudioRouteSnapshot: Sendable {
+    let inputs: [AudioInputOption]
+    let activeDisplayName: String
+    let dataSources: [AudioDataSourceOption]
+    let selectedDataSourceID: Int?
+    let isAllMicsMode: Bool
+    let supportedPolarPatterns: [String]
+    let selectedPolarPattern: String?
+    let hotPlugWarning: String?
+}
+
+// MARK: - AudioManager (All Mics Auto Stereo/Omni + Route/Polar Picker + Hot-Plug + vDSP VU)
 
 final class AudioManager {
     private let session = AVAudioSession.sharedInstance()
     private let meterLock = NSLock()
     private var lastMeterEmitTime: CFTimeInterval = 0
     private var gainTrimDB: Float = 0.0
+    private var isAllMicsPreferred: Bool = false
+    private var currentStereoOrientation: AVAudioSession.StereoOrientation = .landscapeRight
 
     var onMeterUpdate: ((AudioMeterLevels) -> Void)?
-    var onRouteChanged: (([AudioInputOption], String, [AudioDataSourceOption], Int?, String?) -> Void)?
+    var onRouteChanged: ((AudioRouteSnapshot) -> Void)?
 
     init() {
         NotificationCenter.default.addObserver(
@@ -71,9 +86,20 @@ final class AudioManager {
             try session.setPreferredSampleRate(sampleRate)
             try session.setActive(true)
         } catch {
-            // Non-fatal; mic may be denied
+            // Non-fatal if mic permission denied
         }
         emitCurrentRoutes(hotPlugWarning: nil)
+    }
+
+    func updateInterfaceOrientation(_ orientation: UIInterfaceOrientation) {
+        let stereo: AVAudioSession.StereoOrientation
+        switch orientation {
+        case .landscapeLeft: stereo = .landscapeLeft
+        case .landscapeRight: stereo = .landscapeRight
+        default: stereo = .landscapeRight
+        }
+        currentStereoOrientation = stereo
+        try? session.setPreferredInputOrientation(stereo)
     }
 
     func setGainTrimDB(_ db: Float) {
@@ -82,19 +108,44 @@ final class AudioManager {
         meterLock.unlock()
 
         if session.isInputGainSettable {
-            // Map -18..+18 dB around nominal 0.75 hardware gain
             let normalized = min(max(0.75 + (db / 36.0), 0.05), 1.0)
             try? session.setInputGain(normalized)
         }
     }
 
+    /// Engages iPhone 11 Pro multi-microphone Stereo / Omni array capture across built-in mics.
+    func selectAllMicsAutoStereo() {
+        isAllMicsPreferred = true
+        guard let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else {
+            emitCurrentRoutes(hotPlugWarning: nil)
+            return
+        }
+
+        try? session.setPreferredInput(builtIn)
+
+        // Prefer a data source supporting true `.stereo` (combines multiple physical iPhone mics in landscape)
+        if let sources = builtIn.dataSources,
+           let stereoSource = sources.first(where: { $0.supportedPolarPatterns?.contains(.stereo) == true }) {
+            try? stereoSource.setPreferredPolarPattern(.stereo)
+            try? builtIn.setPreferredDataSource(stereoSource)
+            try? session.setPreferredInputOrientation(currentStereoOrientation)
+        } else {
+            // Fallback to system default multi-mic omnidirectional array
+            try? builtIn.setPreferredDataSource(nil)
+        }
+
+        emitCurrentRoutes(hotPlugWarning: nil)
+    }
+
     func selectInput(uid: String) {
+        isAllMicsPreferred = false
         guard let port = session.availableInputs?.first(where: { $0.uid == uid }) else { return }
         try? session.setPreferredInput(port)
         emitCurrentRoutes(hotPlugWarning: nil)
     }
 
     func selectDataSource(id: Int) {
+        isAllMicsPreferred = false
         guard let activeInput = session.currentRoute.inputs.first,
               let ds = activeInput.dataSources?.first(where: { $0.dataSourceID.intValue == id }) else {
             return
@@ -103,11 +154,27 @@ final class AudioManager {
         emitCurrentRoutes(hotPlugWarning: nil)
     }
 
+    func selectPolarPattern(rawValue: String) {
+        guard let activeInput = session.currentRoute.inputs.first,
+              let ds = activeInput.selectedDataSource ?? activeInput.dataSources?.first else {
+            return
+        }
+        let pattern = AVAudioSession.PolarPattern(rawValue: rawValue)
+        guard ds.supportedPolarPatterns?.contains(pattern) == true else { return }
+
+        try? ds.setPreferredPolarPattern(pattern)
+        try? activeInput.setPreferredDataSource(ds)
+        if pattern == .stereo {
+            try? session.setPreferredInputOrientation(currentStereoOrientation)
+        }
+        emitCurrentRoutes(hotPlugWarning: nil)
+    }
+
     func refreshRoutes() {
         emitCurrentRoutes(hotPlugWarning: nil)
     }
 
-    // MARK: - Hot-Plug Protection (SPEC 7.2)
+    // MARK: - Hot-Plug Protection
 
     @objc private func handleRouteChange(_ notification: Notification) {
         let reasonValue = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
@@ -115,7 +182,6 @@ final class AudioManager {
 
         var warning: String?
         if reason == .oldDeviceUnavailable {
-            // External mic unplugged -> fall back smoothly to built-in mic without stopping recording
             if let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
                 try? session.setPreferredInput(builtIn)
             }
@@ -136,33 +202,59 @@ final class AudioManager {
         }
 
         let currentInput = session.currentRoute.inputs.first
-        let activeName = currentInput?.portName ?? "iPhone Microphone"
-        let activeDSName = currentInput?.selectedDataSource?.dataSourceName
-        let displayLabel = activeDSName != nil && currentInput?.portType == .builtInMic
-            ? "iPhone Mic (\(activeDSName!))"
-            : activeName
+        let activeDS = currentInput?.selectedDataSource
+        let activePolar = activeDS?.selectedPolarPattern?.rawValue
+        let isBuiltIn = (currentInput?.portType == .builtInMic)
+
+        let displayLabel: String
+        if isBuiltIn && isAllMicsPreferred {
+            displayLabel = (activePolar == AVAudioSession.PolarPattern.stereo.rawValue)
+                ? "All Mics (Stereo)"
+                : "All Mics (Omni)"
+        } else if isBuiltIn, let dsName = activeDS?.dataSourceName {
+            if let polar = activePolar, polar == AVAudioSession.PolarPattern.stereo.rawValue {
+                displayLabel = "iPhone Mic (\(dsName) • Stereo)"
+            } else {
+                displayLabel = "iPhone Mic (\(dsName))"
+            }
+        } else {
+            displayLabel = currentInput?.portName ?? "iPhone Microphone"
+        }
 
         let dataSources = (currentInput?.dataSources ?? []).map { ds in
             AudioDataSourceOption(
                 id: ds.dataSourceID.intValue,
                 name: ds.dataSourceName,
-                polarPattern: ds.selectedPolarPattern?.rawValue
+                polarPattern: ds.selectedPolarPattern?.rawValue,
+                supportedPolarPatterns: (ds.supportedPolarPatterns ?? []).map(\.rawValue)
             )
         }
-        let selectedDSID = currentInput?.selectedDataSource?.dataSourceID.intValue
+
+        let supportedPolars = (activeDS?.supportedPolarPatterns ?? []).map(\.rawValue)
+
+        let snapshot = AudioRouteSnapshot(
+            inputs: inputs,
+            activeDisplayName: displayLabel,
+            dataSources: dataSources,
+            selectedDataSourceID: activeDS?.dataSourceID.intValue,
+            isAllMicsMode: isBuiltIn && isAllMicsPreferred,
+            supportedPolarPatterns: supportedPolars,
+            selectedPolarPattern: activePolar,
+            hotPlugWarning: hotPlugWarning
+        )
 
         DispatchQueue.main.async { [weak self] in
-            self?.onRouteChanged?(inputs, displayLabel, dataSources, selectedDSID, hotPlugWarning)
+            self?.onRouteChanged?(snapshot)
         }
     }
 
-    // MARK: - Real-Time Stereo VU Metering via Accelerate/vDSP (Int16 & Float32)
+    // MARK: - Real-Time Stereo VU Metering via Accelerate/vDSP
 
     func processAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         let now = CACurrentMediaTime()
         meterLock.lock()
         let trimDB = gainTrimDB
-        if now - lastMeterEmitTime < 0.05 { // ~20 Hz UI updates
+        if now - lastMeterEmitTime < 0.05 {
             meterLock.unlock()
             return
         }
@@ -213,7 +305,6 @@ final class AudioManager {
                 }
             }
         } else {
-            // Standard Int16 PCM -> normalize to [-1.0, 1.0] via vDSP_vflt16
             let int16Count = totalLength / MemoryLayout<Int16>.stride
             guard int16Count > 0 else { return }
             let int16Ptr = UnsafeRawPointer(rawPtr).bindMemory(to: Int16.self, capacity: int16Count)
