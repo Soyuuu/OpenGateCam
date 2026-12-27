@@ -236,7 +236,9 @@ final class VideoWriter {
             sourcePixelBufferAttributes: sourcePixelBufferAttributes
         )
 
-        let audioSettings = configuration.recommendedAudioSettings ?? Self.fallbackAudioSettings()
+        let audioSettings = Self.resolvedAudioSettings(
+            recommended: configuration.recommendedAudioSettings
+        )
         let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
         aInput.expectsMediaDataInRealTime = true
         if writer.canAdd(aInput) {
@@ -414,56 +416,106 @@ final class VideoWriter {
         from meta: VideoFileMetadata,
         fileType: AVFileType
     ) -> [AVMetadataItem] {
-        func makeItem(_ identifier: AVMetadataIdentifier, value: String) -> AVMutableMetadataItem {
+        // QuickTime Metadata items (UTF-8 explicit — read by QuickTime, macOS Finder, MediaInfo, DaVinci Resolve)
+        func makeQTMetadata(_ identifier: AVMetadataIdentifier, value: String) -> AVMutableMetadataItem {
             let item = AVMutableMetadataItem()
             item.identifier = identifier
             item.value = value as NSString
             item.dataType = kCMMetadataBaseDataType_UTF8 as String
+            item.locale = Locale(identifier: "en_US")
+            return item
+        }
+
+        // UserData / iTunes items (leave dataType nil so AVAssetWriter encodes native Windows-readable text atoms!)
+        func makeUserAtom(keySpace: AVMetadataKeySpace, key: AVMetadataKey, value: String) -> AVMutableMetadataItem {
+            let item = AVMutableMetadataItem()
+            item.keySpace = keySpace
+            item.key = key as (NSCopying & NSObjectProtocol)
+            item.value = value as NSString
+            item.locale = Locale(identifier: "en_US")
             return item
         }
 
         let isoDate = ISO8601DateFormatter().string(from: Date())
-        let softwareStr = "OpenGateCam iOS | \(meta.codecDetail) | \(meta.gammaDetail)"
+        let softwareStr = "OpenGateCam | \(meta.codecDetail) | \(meta.gammaDetail)"
+        let artistStr = "Apple iPhone 11 Pro (\(meta.lensDetail))"
+        let albumStr = "\(meta.gammaDetail) • \(meta.colorSpaceDetail)"
 
-        var items: [AVMetadataItem] = [
-            makeItem(.commonIdentifierTitle, value: meta.title),
-            makeItem(.commonIdentifierDescription, value: meta.fullComment),
-            makeItem(.commonIdentifierSoftware, value: softwareStr),
-            makeItem(.commonIdentifierMake, value: "Apple"),
-            makeItem(.commonIdentifierModel, value: "iPhone 11 Pro (\(meta.lensDetail))"),
-            makeItem(.commonIdentifierCreationDate, value: isoDate)
-        ]
+        var items: [AVMetadataItem] = []
 
         if fileType == .mov {
+            // 1. QuickTime User Data (udta ©nam, ©cmt, ©inf, ©ART, ©alb, ©swr) -> Windows Explorer Properties & VLC!
             items.append(contentsOf: [
-                makeItem(.quickTimeMetadataComment, value: meta.fullComment),
-                makeItem(.quickTimeMetadataDescription, value: meta.fullComment),
-                makeItem(.quickTimeMetadataSoftware, value: softwareStr),
-                makeItem(.quickTimeMetadataMake, value: "Apple"),
-                makeItem(.quickTimeMetadataModel, value: "iPhone 11 Pro"),
-                makeItem(.quickTimeUserDataComment, value: meta.fullComment)
+                makeUserAtom(keySpace: .quickTimeUserData, key: .quickTimeUserDataKeyFullName, value: meta.title),
+                makeUserAtom(keySpace: .quickTimeUserData, key: .quickTimeUserDataKeyComment, value: meta.fullComment),
+                makeUserAtom(keySpace: .quickTimeUserData, key: .quickTimeUserDataKeyInformation, value: meta.fullComment),
+                makeUserAtom(keySpace: .quickTimeUserData, key: .quickTimeUserDataKeyDescription, value: meta.fullComment),
+                makeUserAtom(keySpace: .quickTimeUserData, key: .quickTimeUserDataKeyArtist, value: artistStr),
+                makeUserAtom(keySpace: .quickTimeUserData, key: .quickTimeUserDataKeyAlbum, value: albumStr),
+                makeUserAtom(keySpace: .quickTimeUserData, key: .quickTimeUserDataKeySoftware, value: softwareStr),
+                makeUserAtom(keySpace: .quickTimeUserData, key: .quickTimeUserDataKeyMake, value: "Apple"),
+                makeUserAtom(keySpace: .quickTimeUserData, key: .quickTimeUserDataKeyModel, value: "iPhone 11 Pro"),
+                makeUserAtom(keySpace: .quickTimeUserData, key: .quickTimeUserDataKeyCreationDate, value: isoDate)
+            ])
+            // 2. QuickTime Metadata (mdta) -> MediaInfo, QuickTime Player, DaVinci Resolve!
+            items.append(contentsOf: [
+                makeQTMetadata(.quickTimeMetadataTitle, value: meta.title),
+                makeQTMetadata(.quickTimeMetadataComment, value: meta.fullComment),
+                makeQTMetadata(.quickTimeMetadataDescription, value: meta.fullComment),
+                makeQTMetadata(.quickTimeMetadataSoftware, value: softwareStr),
+                makeQTMetadata(.quickTimeMetadataMake, value: "Apple"),
+                makeQTMetadata(.quickTimeMetadataModel, value: "iPhone 11 Pro"),
+                makeQTMetadata(.quickTimeMetadataCreationDate, value: isoDate)
             ])
         } else {
-            // MP4 iTunes/ISO atoms (read directly by Windows Explorer Properties -> Details -> Comments & MediaInfo!)
+            // MP4 iTunes atoms (©nam -> Title, desc -> Subtitle, ©cmt -> Comments, ©ART -> Contributing artists, ©alb -> Album, ©too -> Encoder)
             items.append(contentsOf: [
-                makeItem(.iTunesMetadataUserComment, value: meta.fullComment),
-                makeItem(.iTunesMetadataDescription, value: meta.fullComment),
-                makeItem(.iTunesMetadataEncodingTool, value: softwareStr)
+                makeUserAtom(keySpace: .iTunes, key: .iTunesMetadataKeySongName, value: meta.title),
+                makeUserAtom(keySpace: .iTunes, key: .iTunesMetadataKeyDescription, value: meta.exposureSummary),
+                makeUserAtom(keySpace: .iTunes, key: .iTunesMetadataKeyUserComment, value: meta.fullComment),
+                makeUserAtom(keySpace: .iTunes, key: .iTunesMetadataKeyArtist, value: artistStr),
+                makeUserAtom(keySpace: .iTunes, key: .iTunesMetadataKeyAlbum, value: albumStr),
+                makeUserAtom(keySpace: .iTunes, key: .iTunesMetadataKeyEncodingTool, value: softwareStr),
+                makeUserAtom(keySpace: .iTunes, key: .iTunesMetadataKeyReleaseDate, value: isoDate)
             ])
         }
 
         return items
     }
 
+    private static func resolvedAudioSettings(recommended: [String: Any]?) -> [String: Any] {
+        let session = AVAudioSession.sharedInstance()
+        let sessionChannels = max(1, min(2, session.inputNumberOfChannels))
+        if var settings = recommended {
+            // Ensure Stereo (2ch) is preserved whenever AVAudioSession is delivering 2 channels!
+            let recChannels = (settings[AVNumberOfChannelsKey] as? Int) ?? 1
+            if sessionChannels == 2 && recChannels < 2 {
+                settings[AVNumberOfChannelsKey] = 2
+                settings[AVEncoderBitRateKey] = 256_000
+                var stereoLayout = AudioChannelLayout()
+                stereoLayout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo
+                settings[AVChannelLayoutKey] = Data(bytes: &stereoLayout, count: MemoryLayout<AudioChannelLayout>.size)
+            }
+            return settings
+        }
+        return fallbackAudioSettings()
+    }
+
     private static func fallbackAudioSettings() -> [String: Any] {
         let session = AVAudioSession.sharedInstance()
         let channels = max(1, min(2, session.inputNumberOfChannels))
         let sampleRate = session.sampleRate > 0 ? session.sampleRate : 48_000.0
-        return [
+        var settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVNumberOfChannelsKey: channels,
             AVSampleRateKey: sampleRate,
             AVEncoderBitRateKey: channels == 2 ? 256_000 : 128_000
         ]
+        if channels == 2 {
+            var stereoLayout = AudioChannelLayout()
+            stereoLayout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo
+            settings[AVChannelLayoutKey] = Data(bytes: &stereoLayout, count: MemoryLayout<AudioChannelLayout>.size)
+        }
+        return settings
     }
 }

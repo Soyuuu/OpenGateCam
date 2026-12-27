@@ -27,13 +27,15 @@ struct AudioMeterLevels: Equatable, Sendable {
     let leftPeakdB: Float
     let rightPeakdB: Float
     let isClipping: Bool
+    let channelCount: Int
 
     static let silence = AudioMeterLevels(
         leftRMSdB: -60,
         rightRMSdB: -60,
         leftPeakdB: -60,
         rightPeakdB: -60,
-        isClipping: false
+        isClipping: false,
+        channelCount: 1
     )
 }
 
@@ -60,6 +62,8 @@ final class AudioManager {
 
     var onMeterUpdate: ((AudioMeterLevels) -> Void)?
     var onRouteChanged: ((AudioRouteSnapshot) -> Void)?
+    /// Invoked whenever input channel count / polar pattern changes so `CameraEngine` refreshes its audio connection.
+    var onAudioFormatNeedsRefresh: (() -> Void)?
 
     init() {
         NotificationCenter.default.addObserver(
@@ -113,7 +117,7 @@ final class AudioManager {
         }
     }
 
-    /// Engages iPhone 11 Pro multi-microphone Stereo / Omni array capture across built-in mics.
+    /// Engages iPhone 11 Pro true 2-channel Stereo capture across built-in mic array.
     func selectAllMicsAutoStereo() {
         isAllMicsPreferred = true
         guard let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else {
@@ -121,19 +125,41 @@ final class AudioManager {
             return
         }
 
-        try? session.setPreferredInput(builtIn)
+        do {
+            try session.setCategory(
+                .playAndRecord,
+                mode: .videoRecording,
+                options: [.allowBluetooth, .defaultToSpeaker]
+            )
+            try session.setPreferredSampleRate(48_000)
+            try session.setPreferredInput(builtIn)
 
-        // Prefer a data source supporting true `.stereo` (combines multiple physical iPhone mics in landscape)
-        if let sources = builtIn.dataSources,
-           let stereoSource = sources.first(where: { $0.supportedPolarPatterns?.contains(.stereo) == true }) {
-            try? stereoSource.setPreferredPolarPattern(.stereo)
-            try? builtIn.setPreferredDataSource(stereoSource)
-            try? session.setPreferredInputOrientation(currentStereoOrientation)
-        } else {
-            // Fallback to system default multi-mic omnidirectional array
-            try? builtIn.setPreferredDataSource(nil)
+            // Prefer Back or Front dataSource that supports `.stereo` (Bottom mic on iPhone 11 Pro is mono!)
+            if let sources = builtIn.dataSources {
+                let stereoSources = sources.filter { $0.supportedPolarPatterns?.contains(.stereo) == true }
+                let chosen = stereoSources.first(where: { $0.orientation == .back })
+                    ?? stereoSources.first(where: { $0.orientation == .front })
+                    ?? stereoSources.first
+
+                if let ds = chosen {
+                    try ds.setPreferredPolarPattern(.stereo)
+                    try builtIn.setPreferredDataSource(ds)
+                    try session.setPreferredInputOrientation(currentStereoOrientation)
+                } else {
+                    try builtIn.setPreferredDataSource(nil)
+                }
+            }
+
+            // CRITICAL: Explicitly request 2 input channels so AVAudioSession switches bus from Mono (1) -> Stereo (2)!
+            if session.maximumInputNumberOfChannels >= 2 {
+                try session.setPreferredInputNumberOfChannels(2)
+            }
+            try session.setActive(true)
+        } catch {
+            // Best-effort fallback
         }
 
+        onAudioFormatNeedsRefresh?()
         emitCurrentRoutes(hotPlugWarning: nil)
     }
 
@@ -141,6 +167,10 @@ final class AudioManager {
         isAllMicsPreferred = false
         guard let port = session.availableInputs?.first(where: { $0.uid == uid }) else { return }
         try? session.setPreferredInput(port)
+        if session.maximumInputNumberOfChannels >= 2 {
+            try? session.setPreferredInputNumberOfChannels(2)
+        }
+        onAudioFormatNeedsRefresh?()
         emitCurrentRoutes(hotPlugWarning: nil)
     }
 
@@ -151,6 +181,13 @@ final class AudioManager {
             return
         }
         try? activeInput.setPreferredDataSource(ds)
+        if ds.selectedPolarPattern == .stereo {
+            try? session.setPreferredInputOrientation(currentStereoOrientation)
+            if session.maximumInputNumberOfChannels >= 2 {
+                try? session.setPreferredInputNumberOfChannels(2)
+            }
+        }
+        onAudioFormatNeedsRefresh?()
         emitCurrentRoutes(hotPlugWarning: nil)
     }
 
@@ -166,7 +203,13 @@ final class AudioManager {
         try? activeInput.setPreferredDataSource(ds)
         if pattern == .stereo {
             try? session.setPreferredInputOrientation(currentStereoOrientation)
+            if session.maximumInputNumberOfChannels >= 2 {
+                try? session.setPreferredInputNumberOfChannels(2)
+            }
+        } else {
+            try? session.setPreferredInputNumberOfChannels(1)
         }
+        onAudioFormatNeedsRefresh?()
         emitCurrentRoutes(hotPlugWarning: nil)
     }
 
@@ -353,7 +396,8 @@ final class AudioManager {
             rightRMSdB: toDBFS(rRMS),
             leftPeakdB: lPeakDB,
             rightPeakdB: rPeakDB,
-            isClipping: lPeakDB >= -0.5 || rPeakDB >= -0.5
+            isClipping: lPeakDB >= -0.5 || rPeakDB >= -0.5,
+            channelCount: channels
         )
 
         DispatchQueue.main.async { [weak self] in

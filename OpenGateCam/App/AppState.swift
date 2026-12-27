@@ -642,6 +642,13 @@ final class AppState: ObservableObject {
             }
         }
 
+        audio.onAudioFormatNeedsRefresh = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isRecording else { return }
+                self.cameraEngine.refreshAudioInputConnection()
+            }
+        }
+
         audio.onRouteChanged = { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 guard let self else { return }

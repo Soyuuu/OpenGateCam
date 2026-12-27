@@ -380,6 +380,26 @@ final class CameraEngine: NSObject {
         }
     }
 
+    /// Re-attaches the audio input so `AVCaptureAudioDataOutput` picks up newly negotiated 2-channel Stereo format!
+    func refreshAudioInputConnection() {
+        sessionQueue.async { [weak self] in
+            guard let self, self.isConfigured else { return }
+            self.session.beginConfiguration()
+            defer { self.session.commitConfiguration() }
+
+            if let existing = self.currentAudioInput {
+                self.session.removeInput(existing)
+                self.currentAudioInput = nil
+            }
+            if let audioDevice = AVCaptureDevice.default(for: .audio),
+               let newInput = try? AVCaptureDeviceInput(device: audioDevice),
+               self.session.canAddInput(newInput) {
+                self.session.addInput(newInput)
+                self.currentAudioInput = newInput
+            }
+        }
+    }
+
     func updateInterfaceOrientation(_ orientation: UIInterfaceOrientation) {
         sessionQueue.async { [weak self] in
             guard let self, !self.isRotationLocked else { return }

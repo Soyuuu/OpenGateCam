@@ -27,6 +27,14 @@ struct AudioMeterView: View {
                         .foregroundColor(.white.opacity(0.9))
                         .lineLimit(1)
 
+                    Text(levels.channelCount >= 2 ? "ST" : "1CH")
+                        .font(.system(size: 7.5, weight: .heavy, design: .monospaced))
+                        .foregroundColor(levels.channelCount >= 2 ? .black : .white.opacity(0.8))
+                        .padding(.horizontal, 3.5)
+                        .padding(.vertical, 1)
+                        .background(levels.channelCount >= 2 ? Color.cyan : Color.white.opacity(0.18))
+                        .clipShape(RoundedRectangle(cornerRadius: 2))
+
                     if levels.isClipping {
                         Text("CLIP")
                             .font(.system(size: 8, weight: .heavy, design: .monospaced))
