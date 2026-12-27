@@ -290,8 +290,12 @@ final class CameraEngine: NSObject {
     }
 
     /// Tap-to-focus / subject-tracking point of interest in upright video normalized coords (`0..1`, top-left origin).
-    /// Automatically converts to sensor-space coordinates for Landscape Right (`0°`) & Landscape Left (`180°`).
-    func setPointOfInterest(_ uprightNormalizedPoint: CGPoint, isContinuousTracking: Bool = false) {
+    /// Respects Focus Range, Smooth Cinema AF, and Landscape Left (`180°`) vs Landscape Right (`0°`).
+    func setPointOfInterest(
+        _ uprightNormalizedPoint: CGPoint,
+        isContinuousTracking: Bool = false,
+        updateExposure: Bool = true
+    ) {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.currentVideoDevice else { return }
             let angle = Self.rotationAngle(for: self.currentInterfaceOrientation, isFront: self.currentLensIsFront)
@@ -309,16 +313,26 @@ final class CameraEngine: NSObject {
             do {
                 try device.lockForConfiguration()
                 defer { device.unlockForConfiguration() }
+
+                if device.isAutoFocusRangeRestrictionSupported {
+                    device.autoFocusRangeRestriction = self.currentManualParams.focusRange.avRestriction
+                }
+                if device.isSmoothAutoFocusSupported {
+                    device.isSmoothAutoFocusEnabled = self.currentManualParams.smoothAutoFocus
+                }
+
                 if device.isFocusPointOfInterestSupported && !self.currentManualParams.isFocusManual {
                     device.focusPointOfInterest = clamped
-                    let mode: AVCaptureDevice.FocusMode = isContinuousTracking ? .continuousAutoFocus : .autoFocus
+                    // Always prefer `.continuousAutoFocus` during tracking so the lens smoothly tracks
+                    // without locking/unlocking or hunting; use `.autoFocus` only on deliberate static tap if needed.
+                    let mode: AVCaptureDevice.FocusMode = isContinuousTracking ? .continuousAutoFocus : .continuousAutoFocus
                     if device.isFocusModeSupported(mode) {
                         device.focusMode = mode
-                    } else if device.isFocusModeSupported(.continuousAutoFocus) {
-                        device.focusMode = .continuousAutoFocus
+                    } else if device.isFocusModeSupported(.autoFocus) {
+                        device.focusMode = .autoFocus
                     }
                 }
-                if device.isExposurePointOfInterestSupported && !self.currentManualParams.isExposureManual {
+                if updateExposure && device.isExposurePointOfInterestSupported && !self.currentManualParams.isExposureManual {
                     device.exposurePointOfInterest = clamped
                     if device.isExposureModeSupported(.continuousAutoExposure) {
                         device.exposureMode = .continuousAutoExposure

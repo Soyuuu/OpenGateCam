@@ -2,7 +2,79 @@ import AVFoundation
 import CoreMedia
 import Foundation
 
-// MARK: - Slow Shutter Backend (Used automatically when Manual Shutter is slower than 1/FPS)
+// MARK: - Focus Area Mode (Camera-Style: Full Auto Wide / Center / Tap-Spot / Manual)
+
+enum FocusAreaMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case wideAuto
+    case center
+    case tapSpot
+    case manual
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .wideAuto: return "Full Auto (Wide)"
+        case .center: return "Center (Tengah)"
+        case .tapSpot: return "Tap / Spot"
+        case .manual: return "Manual (MF)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .wideAuto: return "AUTO"
+        case .center: return "CENTER"
+        case .tapSpot: return "TAP"
+        case .manual: return "MF"
+        }
+    }
+
+    var railBadge: String {
+        switch self {
+        case .wideAuto: return "A"
+        case .center: return "C"
+        case .tapSpot: return "T"
+        case .manual: return "M"
+        }
+    }
+}
+
+// MARK: - Focus Range Restriction (Hardware `autoFocusRangeRestriction`)
+
+enum FocusRangeOption: String, CaseIterable, Identifiable, Codable, Sendable {
+    case all
+    case near
+    case far
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: return "Semua Jangkauan (All)"
+        case .near: return "Dekat (Near)"
+        case .far: return "Jauh (Far)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .all: return "ALL"
+        case .near: return "NEAR"
+        case .far: return "FAR"
+        }
+    }
+
+    var avRestriction: AVCaptureDevice.AutoFocusRangeRestriction {
+        switch self {
+        case .all: return .none
+        case .near: return .near
+        case .far: return .far
+        }
+    }
+}
+
+// MARK: - Slow Shutter Backend
 
 enum SlowShutterBackend: String, CaseIterable, Identifiable, Sendable {
     case nativeStepPrint
@@ -46,12 +118,9 @@ enum ShutterDisplayUnit: String, CaseIterable, Identifiable, Sendable {
 struct ManualControlParameters: Equatable, Sendable {
     var isExposureManual: Bool = false
     var iso: Float = 100.0
-    /// Unified shutter range: `1/4s` (0.25s) up to `1/8000s` (hardware minExposureDuration).
     var shutterSeconds: Double = 1.0 / 48.0
     var lock180ShutterAngle: Bool = false
     var exposureBiasEV: Float = 0.0
-
-    /// Backend used automatically whenever manual shutter > 1 / baseFPS (e.g. 1/4, 1/6, 1/8, 1/12).
     var slowShutterBackend: SlowShutterBackend = .nativeStepPrint
 
     var isWBManual: Bool = false
@@ -60,14 +129,15 @@ struct ManualControlParameters: Equatable, Sendable {
 
     var isFocusManual: Bool = false
     var focusLensPosition: Float = 0.5
+    var focusAreaMode: FocusAreaMode = .wideAuto
+    var focusRange: FocusRangeOption = .all
+    var smoothAutoFocus: Bool = true
 
-    /// True whenever user manually picked a shutter slower than the current base frame duration.
     func isSlowShutterActive(baseFPS: Double) -> Bool {
         guard isExposureManual, !lock180ShutterAngle, baseFPS > 0 else { return false }
         return shutterSeconds > (1.0 / baseFPS) + 0.002
     }
 
-    /// Computes GPU temporal blend frame count N (2...12) when using Temporal Blend slow shutter.
     func effectiveTemporalBlendFrames(baseFPS: Double) -> Int {
         guard isSlowShutterActive(baseFPS: baseFPS), slowShutterBackend == .temporalBlend else {
             return 1
@@ -77,7 +147,7 @@ struct ManualControlParameters: Equatable, Sendable {
     }
 }
 
-// MARK: - Hardware Exposure Bounds (per active format)
+// MARK: - Hardware Exposure Bounds
 
 struct DeviceControlBounds: Equatable, Sendable {
     let minISO: Float
@@ -119,10 +189,9 @@ struct DeviceControlBounds: Equatable, Sendable {
     }
 }
 
-// MARK: - ManualControls Applicator (Separated Fast-Path Setters for Smooth Live Sliders)
+// MARK: - ManualControls Applicator
 
 enum ManualControls {
-    /// Applies all manual controls (used on initial setup / format switch). Caller holds `lockForConfiguration()`.
     static func applyAll(
         _ params: ManualControlParameters,
         baseFPS: Double,
@@ -134,7 +203,6 @@ enum ManualControls {
         return actualFPS
     }
 
-    /// Updates ONLY exposure (ISO + Shutter + automatic Slow Shutter when shutter > 1/FPS).
     @discardableResult
     static func applyExposureAndFPS(
         _ params: ManualControlParameters,
@@ -144,7 +212,6 @@ enum ManualControls {
         let format = device.activeFormat
         let isSlow = params.isSlowShutterActive(baseFPS: baseFPS)
 
-        // If slow shutter with Native Step-Print, drop sensor FPS to match requested shutter (down to 1/4s)
         let requestedFPS: Double
         if isSlow && params.slowShutterBackend == .nativeStepPrint {
             let slowFPS = 1.0 / max(params.shutterSeconds, 0.001)
@@ -163,7 +230,6 @@ enum ManualControls {
             if params.lock180ShutterAngle {
                 desiredShutter = 1.0 / max(actualFPS * 2.0, 1.0)
             } else if isSlow && params.slowShutterBackend == .temporalBlend {
-                // Full frame duration per exposure for smooth temporal trail accumulation
                 desiredShutter = 1.0 / max(actualFPS, 1.0)
             }
 
@@ -185,7 +251,6 @@ enum ManualControls {
         return actualFPS
     }
 
-    /// Updates ONLY White Balance (Kelvin + Tint with strict per-channel gain clamping).
     static func applyWhiteBalance(
         _ params: ManualControlParameters,
         to device: AVCaptureDevice
@@ -210,14 +275,31 @@ enum ManualControls {
         }
     }
 
-    /// Updates ONLY Focus (auto-disabled on fixed-focus Ultra Wide & Front cameras).
     static func applyFocus(
         _ params: ManualControlParameters,
         to device: AVCaptureDevice
     ) {
-        if params.isFocusManual && device.isLockingFocusWithCustomLensPositionSupported {
+        if device.isAutoFocusRangeRestrictionSupported {
+            device.autoFocusRangeRestriction = params.focusRange.avRestriction
+        }
+        if device.isSmoothAutoFocusSupported {
+            device.isSmoothAutoFocusEnabled = params.smoothAutoFocus
+        }
+
+        if (params.isFocusManual || params.focusAreaMode == .manual) && device.isLockingFocusWithCustomLensPositionSupported {
             let clampedPos = min(max(params.focusLensPosition, 0.0), 1.0)
             device.setFocusModeLocked(lensPosition: clampedPos, completionHandler: nil)
+            return
+        }
+
+        // Center & Full Auto Wide both use smooth continuous auto-focus anchored at center
+        if params.focusAreaMode == .center || params.focusAreaMode == .wideAuto {
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
+            }
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
         } else if device.isFocusModeSupported(.continuousAutoFocus) {
             device.focusMode = .continuousAutoFocus
         }

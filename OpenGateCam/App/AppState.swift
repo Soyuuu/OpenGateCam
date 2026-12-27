@@ -107,6 +107,11 @@ private struct PersistedAppSettings: Codable {
     var wbTint: Float
     var isFocusManual: Bool
     var focusLensPosition: Float
+    var focusAreaModeRaw: String?
+    var focusRangeRaw: String?
+    var smoothAutoFocus: Bool?
+    var subjectTrackingEnabled: Bool?
+    var showZoomSliderInLensPanel: Bool?
 
     var shutterDisplayUnitRaw: String
     var isoAutoLockOnRecord: Bool
@@ -252,9 +257,11 @@ final class AppState: ObservableObject {
     @Published var batteryLevel: Float = 1.0
     @Published var thermalLevel: ThermalStatusLevel = .nominal
 
-    // MARK: - Permissions, Subject Tracking & Banners
+    // MARK: - Permissions, Focus Reticles, Subject Tracking & Banners
     @Published var permissionState: CameraPermissionState = .notDetermined
+    @Published var subjectTrackingEnabled: Bool = true
     @Published var subjectTrackingState: SubjectTrackingState?
+    @Published var tapFocusIndicatorUV: CGPoint?
     @Published var wbPopupMessage: String?
     @Published var statusBanner: String?
     @Published var warningBanner: String?
@@ -271,12 +278,14 @@ final class AppState: ObservableObject {
     private var zoomAnimFromMM: Double = 26.0
     private var zoomAnimToMM: Double = 26.0
     private var lastTrackingFocusUpdateTime: CFTimeInterval = 0
+    private var lastAppliedFocusPoint: CGPoint = CGPoint(x: 0.5, y: 0.5)
 
     private var recordingStartDate: Date?
     private var recordingTimer: Timer?
     private var bannerDismissTask: Task<Void, Never>?
     private var warningDismissTask: Task<Void, Never>?
     private var wbPopupDismissTask: Task<Void, Never>?
+    private var tapIndicatorDismissTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
     private var hasBootstrapped = false
     private var isRestoringSettings = false
@@ -361,6 +370,11 @@ final class AppState: ObservableObject {
             wbTint: manualParams.wbTint,
             isFocusManual: manualParams.isFocusManual,
             focusLensPosition: manualParams.focusLensPosition,
+            focusAreaModeRaw: manualParams.focusAreaMode.rawValue,
+            focusRangeRaw: manualParams.focusRange.rawValue,
+            smoothAutoFocus: manualParams.smoothAutoFocus,
+            subjectTrackingEnabled: subjectTrackingEnabled,
+            showZoomSliderInLensPanel: showZoomSliderInLensPanel,
             shutterDisplayUnitRaw: shutterDisplayUnit.rawValue,
             isoAutoLockOnRecord: isoAutoLockOnRecord,
             awbAutoLockOnRecord: awbAutoLockOnRecord,
@@ -421,6 +435,21 @@ final class AppState: ObservableObject {
         manualParams.wbTint = saved.wbTint
         manualParams.isFocusManual = saved.isFocusManual
         manualParams.focusLensPosition = saved.focusLensPosition
+        if let rawArea = saved.focusAreaModeRaw, let area = FocusAreaMode(rawValue: rawArea) {
+            manualParams.focusAreaMode = area
+        }
+        if let rawRange = saved.focusRangeRaw, let range = FocusRangeOption(rawValue: rawRange) {
+            manualParams.focusRange = range
+        }
+        if let smoothAF = saved.smoothAutoFocus {
+            manualParams.smoothAutoFocus = smoothAF
+        }
+        if let trackOn = saved.subjectTrackingEnabled {
+            subjectTrackingEnabled = trackOn
+        }
+        if let zoomSld = saved.showZoomSliderInLensPanel {
+            showZoomSliderInLensPanel = zoomSld
+        }
 
         if let unit = ShutterDisplayUnit(rawValue: saved.shutterDisplayUnitRaw) { shutterDisplayUnit = unit }
         isoAutoLockOnRecord = saved.isoAutoLockOnRecord
@@ -486,13 +515,25 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 self.subjectTrackingState = state
                 guard let tracked = state else {
-                    self.cameraEngine.resetFocusAndExposureToCenter()
+                    if self.manualParams.focusAreaMode == .center || self.manualParams.focusAreaMode == .wideAuto {
+                        self.cameraEngine.resetFocusAndExposureToCenter()
+                    }
                     return
                 }
+                // Movement Deadzone (~3.5% screen) + 0.35s cooldown prevents constant AF resets & focus hunting!
                 let now = CACurrentMediaTime()
-                if now - self.lastTrackingFocusUpdateTime >= 0.20 {
+                let dist = hypot(
+                    tracked.centerPoint.x - self.lastAppliedFocusPoint.x,
+                    tracked.centerPoint.y - self.lastAppliedFocusPoint.y
+                )
+                if dist >= 0.035 && (now - self.lastTrackingFocusUpdateTime >= 0.35) {
                     self.lastTrackingFocusUpdateTime = now
-                    self.cameraEngine.setPointOfInterest(tracked.centerPoint, isContinuousTracking: true)
+                    self.lastAppliedFocusPoint = tracked.centerPoint
+                    self.cameraEngine.setPointOfInterest(
+                        tracked.centerPoint,
+                        isContinuousTracking: true,
+                        updateExposure: false
+                    )
                 }
             }
         }
@@ -905,40 +946,98 @@ final class AppState: ObservableObject {
         return ((ay * u + by) * u + cy) * u
     }
 
-    // MARK: - Tap-to-Focus & Subject Tracking
+    // MARK: - Tap-to-Focus, Focus Area/Range & Subject Tracking
+
+    func setFocusAreaMode(_ mode: FocusAreaMode) {
+        if mode == .manual && !deviceBounds.supportsManualFocus {
+            showTemporaryWarning("Lensa \(selectedLens.label) adalah fixed-focus.")
+            return
+        }
+        tapFocusIndicatorUV = nil
+        if mode != .tapSpot {
+            subjectTracker.stopTracking()
+        }
+        updateFocus { p in
+            p.focusAreaMode = mode
+            p.isFocusManual = (mode == .manual)
+            if mode == .manual {
+                p.focusLensPosition = liveFocusPosition
+            }
+        }
+    }
+
+    func setFocusRange(_ range: FocusRangeOption) {
+        updateFocus { p in
+            p.focusRange = range
+        }
+    }
+
+    func setSmoothAutoFocus(_ enabled: Bool) {
+        updateFocus { p in
+            p.smoothAutoFocus = enabled
+        }
+    }
+
+    func setSubjectTrackingEnabled(_ enabled: Bool) {
+        subjectTrackingEnabled = enabled
+        if !enabled {
+            subjectTracker.stopTracking()
+        }
+    }
 
     /// Handles a tap inside the fitted video preview (`previewUV` in `[0..1]`, top-left origin).
-    /// Maps through front-camera preview mirroring & digital zoom so Vision tracks the exact tapped subject.
+    /// Maps accurately through front-camera mirror, Live Gyro-EIS crop, and Digital Zoom!
     func handleTapToFocus(atPreviewNormalizedPoint previewUV: CGPoint) {
         var u = previewUV.x
         let v = previewUV.y
 
-        // Undo horizontal mirror if front-camera preview is mirrored
         if selectedLens.isFront && mirrorFrontPreview {
             u = 1.0 - u
         }
 
-        // Map cropped zoomed preview UV back to full sensor frame UV
+        // Map cropped preview UV (EIS crop / Digital Zoom) back to full sensor frame UV
         let zoom = max(1.0, currentDigitalZoomFactor)
-        let frameU = (u - 0.5) / zoom + 0.5
-        let frameV = (v - 0.5) / zoom + 0.5
+        let eisCrop = Double(gyroEISLevel.uvScale)
+        let combinedScale = max(0.15, min(1.0, eisCrop / zoom))
+        let frameU = (u - 0.5) * combinedScale + 0.5
+        let frameV = (v - 0.5) * combinedScale + 0.5
         let framePoint = CGPoint(
             x: min(max(frameU, 0.02), 0.98),
             y: min(max(frameV, 0.02), 0.98)
         )
 
-        // If user was in Manual Focus, switch back to AF so tap-to-focus can move the focus motor
+        // Switch cleanly into Tap/Spot AF mode
+        manualParams.focusAreaMode = .tapSpot
         if manualParams.isFocusManual && deviceBounds.supportsManualFocus {
             manualParams.isFocusManual = false
         }
 
+        lastAppliedFocusPoint = framePoint
         lastTrackingFocusUpdateTime = CACurrentMediaTime()
-        cameraEngine.setPointOfInterest(framePoint, isContinuousTracking: false)
-        subjectTracker.startTracking(atNormalizedPoint: framePoint)
+        cameraEngine.setPointOfInterest(framePoint, isContinuousTracking: false, updateExposure: true)
+
+        if subjectTrackingEnabled {
+            tapFocusIndicatorUV = nil
+            subjectTracker.startTracking(atNormalizedPoint: framePoint)
+        } else {
+            // Plain Tap-to-Focus (0% Vision load!) with clean 2-second focus box
+            subjectTracker.stopTracking()
+            tapFocusIndicatorUV = previewUV
+            tapIndicatorDismissTask?.cancel()
+            tapIndicatorDismissTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
+                self?.tapFocusIndicatorUV = nil
+            }
+        }
     }
 
     func clearSubjectTracking() {
         subjectTracker.stopTracking()
+        tapFocusIndicatorUV = nil
+        if manualParams.focusAreaMode == .tapSpot {
+            manualParams.focusAreaMode = .wideAuto
+        }
         cameraEngine.resetFocusAndExposureToCenter()
     }
 
@@ -1048,15 +1147,10 @@ final class AppState: ObservableObject {
     }
 
     func toggleFocusManual() {
-        guard deviceBounds.supportsManualFocus else {
-            showTemporaryWarning("Lensa \(selectedLens.label) adalah fixed-focus.")
-            return
-        }
-        updateFocus { p in
-            p.isFocusManual.toggle()
-            if p.isFocusManual {
-                p.focusLensPosition = liveFocusPosition
-            }
+        if manualParams.isFocusManual {
+            setFocusAreaMode(.wideAuto)
+        } else {
+            setFocusAreaMode(.manual)
         }
     }
 
@@ -1431,6 +1525,8 @@ final class AppState: ObservableObject {
         let rawBattery = UIDevice.current.batteryLevel
         batteryLevel = rawBattery >= 0 ? rawBattery : 1.0
         thermalLevel = ThermalStatusLevel(thermalState: ProcessInfo.processInfo.thermalState)
+        // A13 Thermal Guardrail: use .accurate ANE tracking normally; drop to .fast under HOT/CRIT load
+        subjectTracker.setPreferAccurate(!(recordPriorityThrottle && thermalLevel.shouldThrottle))
         syncPipelineRenderConfig()
     }
 

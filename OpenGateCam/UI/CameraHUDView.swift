@@ -94,7 +94,27 @@ struct CameraHUDView: View {
                         }
                     }
 
-                    // Animated Tap-to-Focus & Subject Tracking Reticle
+                    // Center Focus Area Reticle (when Focus Area = Center)
+                    if appState.manualParams.focusAreaMode == .center && appState.subjectTrackingState == nil {
+                        TrackingCornerBrackets()
+                            .stroke(Color.white.opacity(0.75), lineWidth: 1.4)
+                            .frame(width: 58, height: 58)
+                            .position(x: videoRect.midX, y: videoRect.midY)
+                            .allowsHitTesting(false)
+                    }
+
+                    // Plain Tap-to-Focus 2-Second Box (when Subject Tracking is OFF)
+                    if let tapUV = appState.tapFocusIndicatorUV, appState.subjectTrackingState == nil {
+                        let px = videoRect.minX + tapUV.x * videoRect.width
+                        let py = videoRect.minY + tapUV.y * videoRect.height
+                        TrackingCornerBrackets()
+                            .stroke(bmBlue, lineWidth: 2.0)
+                            .frame(width: 60, height: 60)
+                            .position(x: px, y: py)
+                            .allowsHitTesting(false)
+                    }
+
+                    // Animated Hybrid Subject Tracking Reticle (when Subject Tracking is ON)
                     if let track = appState.subjectTrackingState {
                         subjectTrackingReticle(state: track, in: videoRect)
                             .allowsHitTesting(false)
@@ -453,14 +473,14 @@ struct CameraHUDView: View {
                 .buttonStyle(.plain)
             }
 
-            if appState.subjectTrackingState != nil {
+            if let track = appState.subjectTrackingState {
                 Button {
                     appState.clearSubjectTracking()
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: "scope")
+                        Image(systemName: track.isFaceLocked ? "face.smiling" : "scope")
                             .font(.system(size: 8.5, weight: .bold))
-                        Text("TRACK ×")
+                        Text(track.isFaceLocked ? "FACE ×" : "TRACK ×")
                             .font(.system(size: 8, weight: .heavy, design: .monospaced))
                     }
                     .foregroundColor(.black)
@@ -1005,47 +1025,109 @@ struct CameraHUDView: View {
         }
     }
 
-    // MARK: Panel 8 — Focus Vertical Dial on Right Side
+    // MARK: Panel 8 — Pro Camera Focus Panel (Wide Auto / Center / Tap / MF + Range All/Near/Far + Track ON/OFF)
 
     private var focusRightPanel: some View {
         let pos = appState.manualParams.isFocusManual ? appState.manualParams.focusLensPosition : appState.liveFocusPosition
-        return VStack(spacing: 8) {
-            if appState.deviceBounds.supportsManualFocus {
-                VerticalBlackmagicDial(
-                    value: Binding(
-                        get: { Double(pos) },
-                        set: { val in
-                            appState.updateFocus { p in
-                                p.isFocusManual = true
-                                p.focusLensPosition = Float(val)
+        return HStack(alignment: .center, spacing: 8) {
+            // Optional Left Column: Vertical Manual Focus Slider when MF is selected
+            if appState.manualParams.focusAreaMode == .manual {
+                if appState.deviceBounds.supportsManualFocus {
+                    VerticalBlackmagicDial(
+                        value: Binding(
+                            get: { Double(pos) },
+                            set: { val in
+                                appState.updateFocus { p in
+                                    p.focusAreaMode = .manual
+                                    p.isFocusManual = true
+                                    p.focusLensPosition = Float(val)
+                                }
                             }
-                        }
-                    ),
-                    range: 0.0...1.0,
-                    displayText: String(format: "%.2f", pos),
-                    accentColor: .cyan
-                )
-            } else {
-                Text("Fixed\nFocus")
-                    .font(.caption.bold())
-                    .foregroundColor(.orange)
-                    .multilineTextAlignment(.center)
-                    .padding(10)
+                        ),
+                        range: 0.0...1.0,
+                        displayText: String(format: "%.2f", pos),
+                        accentColor: .cyan
+                    )
+                } else {
+                    Text("Fixed\nFocus")
+                        .font(.caption2.bold())
+                        .foregroundColor(.orange)
+                        .multilineTextAlignment(.center)
+                        .padding(6)
+                }
             }
 
-            panelChip(
-                title: appState.manualParams.isFocusManual ? "MF" : "AF",
-                isSelected: appState.manualParams.isFocusManual,
-                activeColor: bmBlue
-            ) { appState.toggleFocusManual() }
+            // Right Column: Focus Area + Subject Tracking ON/OFF + Focus Range + Smooth AF & Peaking
+            VStack(spacing: 5) {
+                Text("AREA")
+                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.55))
 
-            panelChip(
-                title: "PEAK",
-                isSelected: appState.enablePeaking,
-                activeColor: .green
-            ) {
-                appState.enablePeaking.toggle()
-                appState.syncPipelineRenderConfig()
+                ForEach(FocusAreaMode.allCases) { mode in
+                    panelChip(
+                        title: mode.shortLabel,
+                        isSelected: appState.manualParams.focusAreaMode == mode,
+                        activeColor: bmBlue
+                    ) {
+                        appState.setFocusAreaMode(mode)
+                    }
+                }
+
+                Divider().frame(width: 66).background(Color.white.opacity(0.2))
+
+                // Subject Tracking ON / OFF Toggle (OFF = plain tap-to-focus, 0% Vision load)
+                panelChip(
+                    title: appState.subjectTrackingEnabled ? "TRACK ON" : "TRACK OFF",
+                    isSelected: appState.subjectTrackingEnabled,
+                    activeColor: .yellow
+                ) {
+                    appState.setSubjectTrackingEnabled(!appState.subjectTrackingEnabled)
+                }
+
+                // Focus Range (ALL / NEAR / FAR)
+                HStack(spacing: 3) {
+                    ForEach(FocusRangeOption.allCases) { range in
+                        let isSel = appState.manualParams.focusRange == range
+                        Button {
+                            appState.setFocusRange(range)
+                        } label: {
+                            Text(range.shortLabel)
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .foregroundColor(.white)
+                                .frame(width: 28, height: 22)
+                                .background(isSel ? bmBlue : Color.white.opacity(0.12))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                HStack(spacing: 4) {
+                    Button {
+                        appState.setSmoothAutoFocus(!appState.manualParams.smoothAutoFocus)
+                    } label: {
+                        Text("SMTH")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                            .frame(width: 42, height: 22)
+                            .background(appState.manualParams.smoothAutoFocus ? Color.cyan.opacity(0.8) : Color.white.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        appState.enablePeaking.toggle()
+                        appState.syncPipelineRenderConfig()
+                    } label: {
+                        Text("PEAK")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                            .frame(width: 42, height: 22)
+                            .background(appState.enablePeaking ? Color.green.opacity(0.85) : Color.white.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
     }
@@ -1244,11 +1326,11 @@ struct CameraHUDView: View {
 
             Spacer(minLength: 5)
 
-            // 2. Focus (A/M)
+            // 2. Focus (Area: A / C / T / M)
             railToolButton(
                 systemImage: "camera.metering.center.weighted",
-                isActive: activePanel == .focus || appState.manualParams.isFocusManual,
-                badgeText: appState.manualParams.isFocusManual ? "M" : "A"
+                isActive: activePanel == .focus || appState.manualParams.focusAreaMode != .wideAuto,
+                badgeText: appState.manualParams.focusAreaMode.railBadge
             ) { togglePanel(.focus) }
 
             Spacer(minLength: 5)
@@ -1424,16 +1506,18 @@ struct CameraHUDView: View {
 
     private func subjectTrackingReticle(state: SubjectTrackingState, in videoRect: CGRect) -> some View {
         let zoom = CGFloat(max(1.0, appState.currentDigitalZoomFactor))
+        let eisCrop = CGFloat(appState.gyroEISLevel.uvScale)
+        let combinedScale = max(0.15, min(1.0, eisCrop / zoom))
         let mirror = appState.selectedLens.isFront && appState.mirrorFrontPreview
 
-        // Map full-frame Vision normalized box into current zoomed & optionally mirrored preview coordinates
+        // Map full-frame Vision normalized box into current EIS+Zoom cropped & optionally mirrored preview coords
         let rawCenterX = mirror ? (1.0 - state.centerPoint.x) : state.centerPoint.x
         let rawCenterY = state.centerPoint.y
 
-        let viewU = (rawCenterX - 0.5) * zoom + 0.5
-        let viewV = (rawCenterY - 0.5) * zoom + 0.5
-        let boxW = max(46, min(140, state.normalizedRect.width * videoRect.width * zoom))
-        let boxH = max(46, min(140, state.normalizedRect.height * videoRect.height * zoom))
+        let viewU = (rawCenterX - 0.5) / combinedScale + 0.5
+        let viewV = (rawCenterY - 0.5) / combinedScale + 0.5
+        let boxW = max(46, min(150, (state.normalizedRect.width / combinedScale) * videoRect.width))
+        let boxH = max(46, min(150, (state.normalizedRect.height / combinedScale) * videoRect.height))
 
         let posX = videoRect.minX + viewU * videoRect.width
         let posY = videoRect.minY + viewV * videoRect.height
@@ -1442,18 +1526,17 @@ struct CameraHUDView: View {
         return Group {
             if isVisible {
                 ZStack {
-                    // Clean yellow/amber cinema tracking corner brackets
                     TrackingCornerBrackets()
-                        .stroke(Color.yellow, lineWidth: 2.0)
+                        .stroke(state.isFaceLocked ? Color.green : Color.yellow, lineWidth: 2.0)
                         .frame(width: boxW, height: boxH)
 
                     Circle()
-                        .fill(Color.yellow)
+                        .fill(state.isFaceLocked ? Color.green : Color.yellow)
                         .frame(width: 4, height: 4)
                 }
                 .position(x: posX, y: posY)
-                .animation(.linear(duration: 0.065), value: posX)
-                .animation(.linear(duration: 0.065), value: posY)
+                .animation(.linear(duration: 0.055), value: posX)
+                .animation(.linear(duration: 0.055), value: posY)
             }
         }
     }

@@ -591,6 +591,39 @@ struct SettingsSheetView: View {
 
     private var monitorAndSafetyTab: some View {
         Form {
+            Section("Focus & Subject Tracking") {
+                Toggle("Subject Tracking saat Tap (Vision ANE)", isOn: Binding(
+                    get: { appState.subjectTrackingEnabled },
+                    set: { appState.setSubjectTrackingEnabled($0) }
+                ))
+                Text("Jika OFF, tap layar menjadi Tap-to-Focus biasa (beban Vision 0% — paling dingin untuk rekam durasi panjang).")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                Picker("Focus Area", selection: Binding(
+                    get: { appState.manualParams.focusAreaMode },
+                    set: { appState.setFocusAreaMode($0) }
+                )) {
+                    ForEach(FocusAreaMode.allCases) { area in
+                        Text(area.label).tag(area)
+                    }
+                }
+
+                Picker("Jangkauan Fokus (Focus Range)", selection: Binding(
+                    get: { appState.manualParams.focusRange },
+                    set: { appState.setFocusRange($0) }
+                )) {
+                    ForEach(FocusRangeOption.allCases) { r in
+                        Text(r.label).tag(r)
+                    }
+                }
+
+                Toggle("Smooth Cinema Auto-Focus", isOn: Binding(
+                    get: { appState.manualParams.smoothAutoFocus },
+                    set: { appState.setSmoothAutoFocus($0) }
+                ))
+            }
+
             Section("Viewfinder Resolution (Smoothness & Thermal)") {
                 Picker("Preview Resolution", selection: $appState.viewfinderResolution) {
                     ForEach(ViewfinderResolutionOption.allCases) { opt in
