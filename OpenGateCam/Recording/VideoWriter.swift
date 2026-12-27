@@ -2,10 +2,13 @@ import AVFoundation
 import CoreMedia
 import CoreVideo
 import Foundation
+import simd
+import VideoToolbox
 
-// MARK: - Codec Option (Phase 1: H.264 & HEVC 8-bit; Phase 3/4 adds HEVC 10-bit Main10)
+// MARK: - Codec Option (H.264, HEVC 8-bit, HEVC 10-bit Main10)
 
 enum VideoCodecOption: String, CaseIterable, Identifiable, Sendable {
+    case hevc10Bit
     case hevc8Bit
     case h264
 
@@ -13,15 +16,46 @@ enum VideoCodecOption: String, CaseIterable, Identifiable, Sendable {
 
     var label: String {
         switch self {
-        case .hevc8Bit: return "HEVC"
+        case .hevc10Bit: return "HEVC 10-bit"
+        case .hevc8Bit: return "HEVC 8-bit"
+        case .h264: return "H.264"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .hevc10Bit: return "H.265 10b"
+        case .hevc8Bit: return "H.265 8b"
         case .h264: return "H.264"
         }
     }
 
     var avCodecType: AVVideoCodecType {
         switch self {
-        case .hevc8Bit: return .hevc
+        case .hevc10Bit, .hevc8Bit: return .hevc
         case .h264: return .h264
+        }
+    }
+
+    var is10Bit: Bool {
+        self == .hevc10Bit
+    }
+}
+
+// MARK: - GOP Length Option
+
+enum GOPLengthOption: Int, CaseIterable, Identifiable, Sendable {
+    case allIntra = 1
+    case gop12 = 12
+    case gop24 = 24
+    case gop30 = 30
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .allIntra: return "1 (All-I)"
+        default: return "\(rawValue) frames"
         }
     }
 }
@@ -35,8 +69,9 @@ struct VideoWriterConfiguration {
     let height: Int
     let codec: VideoCodecOption
     let bitrateMbps: Double
+    let gopLength: GOPLengthOption
     let targetFPS: Double
-    let useP3ColorProperties: Bool
+    let colorMetadata: ColorMetadataTag
     let recommendedAudioSettings: [String: Any]?
 }
 
@@ -68,7 +103,7 @@ enum VideoWriterError: LocalizedError {
     }
 }
 
-// MARK: - VideoWriter (AVAssetWriter + Pooled Metal-Compatible CVPixelBuffer)
+// MARK: - VideoWriter (AVAssetWriter + Pooled 8-bit BGRA / 10-bit x420 CVPixelBuffer)
 
 final class VideoWriter {
     private let lock = NSLock()
@@ -79,11 +114,14 @@ final class VideoWriter {
     private var audioInput: AVAssetWriterInput?
 
     private var activeClip: ClipDescriptor?
+    private var is10BitSession: Bool = false
     private var isWritingFlag: Bool = false
     private var hasStartedSession: Bool = false
     private var sessionStartPTS: CMTime = .invalid
     private var lastVideoPTS: CMTime = .invalid
     private var writtenVideoFrames: Int = 0
+
+    var onFirstVideoFramePTS: ((Double) -> Void)?
 
     var isRecording: Bool {
         lock.lock()
@@ -105,37 +143,47 @@ final class VideoWriter {
             throw VideoWriterError.invalidDimensions
         }
 
-        // Ensure target URL does not already exist
         if FileManager.default.fileExists(atPath: configuration.clip.videoURL.path) {
             try? FileManager.default.removeItem(at: configuration.clip.videoURL)
         }
 
         let writer = try AVAssetWriter(outputURL: configuration.clip.videoURL, fileType: configuration.fileType)
 
-        // Video compression properties
         let averageBitRate = Int(configuration.bitrateMbps * 1_000_000.0)
-        let gopFrames = max(1, Int(configuration.targetFPS.rounded()))
         var compressionProperties: [String: Any] = [
             AVVideoAverageBitRateKey: averageBitRate,
             AVVideoExpectedSourceFrameRateKey: configuration.targetFPS,
-            AVVideoMaxKeyFrameIntervalKey: gopFrames
+            AVVideoMaxKeyFrameIntervalKey: configuration.gopLength.rawValue
         ]
-        if configuration.codec == .h264 {
+
+        switch configuration.codec {
+        case .hevc10Bit:
+            compressionProperties[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String
+        case .hevc8Bit:
+            compressionProperties[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main_AutoLevel as String
+        case .h264:
             compressionProperties[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
         }
 
         let colorProperties: [String: Any]
-        if configuration.useP3ColorProperties {
+        switch configuration.colorMetadata {
+        case .rec709Neutral:
+            colorProperties = [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+            ]
+        case .displayP3:
             colorProperties = [
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_P3_D65,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
             ]
-        } else {
+        case .ituR2020:
             colorProperties = [
-                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
-                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020
             ]
         }
 
@@ -155,9 +203,13 @@ final class VideoWriter {
         }
         writer.add(vInput)
 
-        // Zero-copy Metal-compatible IOSurface pixel buffer pool
+        // Zero-copy Metal-compatible IOSurface pixel buffer pool (x420 for 10-bit HEVC, BGRA for 8-bit)
+        let poolPixelFormat: OSType = configuration.codec.is10Bit
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_32BGRA
+
         let sourcePixelBufferAttributes: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey as String: poolPixelFormat,
             kCVPixelBufferWidthKey as String: configuration.width,
             kCVPixelBufferHeightKey as String: configuration.height,
             kCVPixelBufferMetalCompatibilityKey as String: true,
@@ -168,7 +220,6 @@ final class VideoWriter {
             sourcePixelBufferAttributes: sourcePixelBufferAttributes
         )
 
-        // Audio input (recommended settings from AVCaptureAudioDataOutput or safe AAC fallback)
         let audioSettings = configuration.recommendedAudioSettings ?? Self.fallbackAudioSettings()
         let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
         aInput.expectsMediaDataInRealTime = true
@@ -187,6 +238,7 @@ final class VideoWriter {
         self.videoInput = vInput
         self.pixelBufferAdaptor = adaptor
         self.activeClip = configuration.clip
+        self.is10BitSession = configuration.codec.is10Bit
         self.hasStartedSession = false
         self.sessionStartPTS = .invalid
         self.lastVideoPTS = .invalid
@@ -194,48 +246,54 @@ final class VideoWriter {
         self.isWritingFlag = true
     }
 
-    // MARK: - Append Video Frame (Single-Pass Metal -> Pooled PixelBuffer)
+    // MARK: - Append Video Frame
 
-    /// Renders `sourcePixelBuffer` directly into the writer's pooled `CVPixelBuffer` via `MetalPipeline`
-    /// and appends it to `AVAssetWriter`. Returns `false` if the frame was dropped (encoder busy).
     @discardableResult
     func appendVideo(
         sourcePixelBuffer: CVPixelBuffer,
         presentationTime pts: CMTime,
+        homography: simd_float3x3,
+        eisScale: Float,
         pipeline: MetalPipeline
     ) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        var firstPTSCallbackToInvoke: (Double, (Double) -> Void)?
 
+        lock.lock()
         guard isWritingFlag,
               let writer = assetWriter,
               let vInput = videoInput,
               let adaptor = pixelBufferAdaptor,
               writer.status == .writing else {
+            lock.unlock()
             return false
         }
 
-        // Guarantee strictly monotonic PTS
         if lastVideoPTS.isValid && CMTimeCompare(pts, lastVideoPTS) <= 0 {
+            lock.unlock()
             return false
         }
 
-        guard vInput.isReadyForMoreMediaData else {
-            return false
-        }
-
-        guard let pool = adaptor.pixelBufferPool else {
+        guard vInput.isReadyForMoreMediaData, let pool = adaptor.pixelBufferPool else {
+            lock.unlock()
             return false
         }
 
         var pooledBuffer: CVPixelBuffer?
         let poolStatus = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pooledBuffer)
         guard poolStatus == kCVReturnSuccess, let dstBuffer = pooledBuffer else {
+            lock.unlock()
             return false
         }
 
-        // Single-pass GPU YCbCr -> BGRA (+ Catmull-Rom downscale when 4K -> 3K/2K)
-        guard pipeline.renderForRecording(sourceBuffer: sourcePixelBuffer, destinationBuffer: dstBuffer) else {
+        let rendered = pipeline.renderForRecording(
+            sourceBuffer: sourcePixelBuffer,
+            destinationBuffer: dstBuffer,
+            homography: homography,
+            eisScale: eisScale,
+            is10BitYCbCr: is10BitSession
+        )
+        guard rendered else {
+            lock.unlock()
             return false
         }
 
@@ -243,6 +301,9 @@ final class VideoWriter {
             writer.startSession(atSourceTime: pts)
             sessionStartPTS = pts
             hasStartedSession = true
+            if let cb = onFirstVideoFramePTS {
+                firstPTSCallbackToInvoke = (CMTimeGetSeconds(pts), cb)
+            }
         }
 
         let appended = adaptor.append(dstBuffer, withPresentationTime: pts)
@@ -250,10 +311,15 @@ final class VideoWriter {
             lastVideoPTS = pts
             writtenVideoFrames += 1
         }
+        lock.unlock()
+
+        if let (seconds, cb) = firstPTSCallbackToInvoke {
+            cb(seconds)
+        }
         return appended
     }
 
-    // MARK: - Append Audio SampleBuffer
+    // MARK: - Append Audio
 
     func appendAudio(sampleBuffer: CMSampleBuffer) {
         lock.lock()
@@ -269,9 +335,7 @@ final class VideoWriter {
         }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard pts.isValid, CMTimeCompare(pts, sessionStartPTS) >= 0 else {
-            return
-        }
+        guard pts.isValid, CMTimeCompare(pts, sessionStartPTS) >= 0 else { return }
 
         aInput.append(sampleBuffer)
     }
@@ -296,7 +360,6 @@ final class VideoWriter {
             aInput?.markAsFinished()
         }
 
-        // Clear active references before unlocking so no subsequent appends touch this writer
         assetWriter = nil
         videoInput = nil
         pixelBufferAdaptor = nil

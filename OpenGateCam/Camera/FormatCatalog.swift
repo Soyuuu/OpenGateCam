@@ -20,11 +20,27 @@ enum CameraLens: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    var focalLengthLabel: String {
+        switch self {
+        case .ultraWide: return "13mm"
+        case .wide: return "26mm"
+        case .telephoto: return "52mm"
+        }
+    }
+
+    var apertureLabel: String {
+        switch self {
+        case .ultraWide: return "f/2.4"
+        case .wide: return "f/1.8"
+        case .telephoto: return "f/2.0"
+        }
+    }
+
     var fullName: String {
         switch self {
-        case .ultraWide: return "Ultra Wide (f/2.4)"
-        case .wide: return "Wide (f/1.8 OIS)"
-        case .telephoto: return "Telephoto (f/2.0 OIS)"
+        case .ultraWide: return "13mm Ultra Wide (f/2.4)"
+        case .wide: return "26mm Wide (f/1.8 OIS)"
+        case .telephoto: return "52mm Telephoto (f/2.0 OIS)"
         }
     }
 
@@ -49,22 +65,45 @@ enum CameraLens: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-// MARK: - Open Gate & Unlocked Capture Modes
+// MARK: - Open Gate (4:3), Standard 16:9 & All Unlocked Modes
 
 enum CaptureMode: String, CaseIterable, Identifiable, Sendable {
     case openGate4K
     case openGate3K
     case openGate2K
+    case uhd16x9
+    case fhd16x9
     case allUnlocked
 
     var id: String { rawValue }
+
+    var badgeTop: String {
+        switch self {
+        case .openGate4K: return "OG 4K"
+        case .openGate3K: return "OG 3K"
+        case .openGate2K: return "OG 2K"
+        case .uhd16x9: return "4K"
+        case .fhd16x9: return "1080p"
+        case .allUnlocked: return "RAW+"
+        }
+    }
+
+    var badgeBottom: String {
+        switch self {
+        case .openGate4K, .openGate3K, .openGate2K: return "4:3"
+        case .uhd16x9, .fhd16x9: return "16:9"
+        case .allUnlocked: return "ALL"
+        }
+    }
 
     var shortLabel: String {
         switch self {
         case .openGate4K: return "4K OG"
         case .openGate3K: return "3K OG"
         case .openGate2K: return "2K OG"
-        case .allUnlocked: return "UNLOCKED"
+        case .uhd16x9: return "4K 16:9"
+        case .fhd16x9: return "1080p 16:9"
+        case .allUnlocked: return "Unlocked"
         }
     }
 
@@ -73,15 +112,23 @@ enum CaptureMode: String, CaseIterable, Identifiable, Sendable {
         case .openGate4K: return "4K Open Gate (4:3)"
         case .openGate3K: return "3K Open Gate (4:3)"
         case .openGate2K: return "2K Open Gate (4:3)"
+        case .uhd16x9: return "4K UHD (16:9)"
+        case .fhd16x9: return "1080p Full HD (16:9)"
         case .allUnlocked: return "All Unlocked Formats"
         }
     }
 
     var isOpenGatePreset: Bool {
-        self != .allUnlocked
+        switch self {
+        case .openGate4K, .openGate3K, .openGate2K: return true
+        default: return false
+        }
     }
 
-    /// Output dimensions for AVAssetWriter. For `.allUnlocked`, falls back to native format dimensions.
+    var isSixteenByNinePreset: Bool {
+        self == .uhd16x9 || self == .fhd16x9
+    }
+
     func outputDimensions(
         nativeDimensions: CMVideoDimensions,
         useAlternateSize: Bool
@@ -99,6 +146,10 @@ enum CaptureMode: String, CaseIterable, Identifiable, Sendable {
             return useAlternateSize
                 ? CMVideoDimensions(width: 1920, height: 1440)
                 : CMVideoDimensions(width: 2048, height: 1536)
+        case .uhd16x9:
+            return CMVideoDimensions(width: 3840, height: 2160)
+        case .fhd16x9:
+            return CMVideoDimensions(width: 1920, height: 1080)
         case .allUnlocked:
             return nativeDimensions
         }
@@ -109,7 +160,38 @@ enum CaptureMode: String, CaseIterable, Identifiable, Sendable {
         case .openGate4K: return 80.0
         case .openGate3K: return 55.0
         case .openGate2K: return 35.0
+        case .uhd16x9: return 65.0
+        case .fhd16x9: return 30.0
         case .allUnlocked: return 60.0
+        }
+    }
+}
+
+// MARK: - Native ISP Stabilization Fallback (16:9 Only)
+
+enum NativeISPStabilizationMode: String, CaseIterable, Identifiable, Sendable {
+    case off
+    case standard
+    case cinematic
+    case cinematicExtended
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .standard: return "Standard"
+        case .cinematic: return "Cinematic"
+        case .cinematicExtended: return "Cinematic Extended"
+        }
+    }
+
+    var avMode: AVCaptureVideoStabilizationMode {
+        switch self {
+        case .off: return .off
+        case .standard: return .standard
+        case .cinematic: return .cinematic
+        case .cinematicExtended: return .cinematicExtended
         }
     }
 }
@@ -117,16 +199,16 @@ enum CaptureMode: String, CaseIterable, Identifiable, Sendable {
 // MARK: - Format Descriptor
 
 struct CameraFormatOption: Identifiable, Hashable, Sendable {
-    /// Index into `device.formats` for deterministic O(1) lookup.
     let id: Int
     let width: Int32
     let height: Int32
     let minFPS: Double
     let maxFPS: Double
     let isOpenGate4by3: Bool
+    let isSixteenByNine: Bool
     let isBinned: Bool
     let supportsP3D65: Bool
-    let supportsNativeStabilization: Bool
+    let supportedNativeStabilizations: [NativeISPStabilizationMode]
     let mediaSubType: FourCharCode
     let fieldOfView: Float
 
@@ -144,15 +226,9 @@ struct CameraFormatOption: Identifiable, Hashable, Sendable {
     }
 
     var aspectLabel: String {
-        if isOpenGate4by3 {
-            return "4:3"
-        }
-        if abs(aspectRatio - (16.0 / 9.0)) < 0.02 {
-            return "16:9"
-        }
-        if abs(aspectRatio - 1.0) < 0.02 {
-            return "1:1"
-        }
+        if isOpenGate4by3 { return "4:3" }
+        if isSixteenByNine { return "16:9" }
+        if abs(aspectRatio - 1.0) < 0.02 { return "1:1" }
         return String(format: "%.2f:1", aspectRatio)
     }
 
@@ -182,12 +258,16 @@ struct CameraFormatOption: Identifiable, Hashable, Sendable {
 
 enum FormatCatalog {
     private static let fourByThreeTarget = 4.0 / 3.0
-    private static let fourByThreeTolerance = 0.01
+    private static let sixteenByNineTarget = 16.0 / 9.0
 
     static func isFourByThree(width: Int32, height: Int32) -> Bool {
         guard width > 0, height > 0 else { return false }
-        let ratio = Double(width) / Double(height)
-        return abs(ratio - fourByThreeTarget) < fourByThreeTolerance
+        return abs((Double(width) / Double(height)) - fourByThreeTarget) < 0.01
+    }
+
+    static func isSixteenByNine(width: Int32, height: Int32) -> Bool {
+        guard width > 0, height > 0 else { return false }
+        return abs((Double(width) / Double(height)) - sixteenByNineTarget) < 0.02
     }
 
     static func isSupportedVideoSubType(_ subType: FourCharCode) -> Bool {
@@ -205,7 +285,6 @@ enum FormatCatalog {
         return String(bytes: bytes, encoding: .ascii) ?? "????"
     }
 
-    /// Enumerates all usable video formats exposed by `device.formats`.
     static func allFormats(for device: AVCaptureDevice) -> [CameraFormatOption] {
         var result: [CameraFormatOption] = []
         result.reserveCapacity(device.formats.count)
@@ -226,8 +305,17 @@ enum FormatCatalog {
             let minFPS = ranges.map(\.minFrameRate).min() ?? 1.0
             let maxFPS = ranges.map(\.maxFrameRate).max() ?? 30.0
             let isOG = isFourByThree(width: dims.width, height: dims.height)
+            let is16x9 = isSixteenByNine(width: dims.width, height: dims.height)
             let supportsP3 = format.supportedColorSpaces.contains(.P3_D65)
-            let supportsStab = format.isVideoStabilizationModeSupported(.standard)
+
+            var stabModes: [NativeISPStabilizationMode] = [.off]
+            if !isOG {
+                for mode in [NativeISPStabilizationMode.standard, .cinematic, .cinematicExtended] {
+                    if format.isVideoStabilizationModeSupported(mode.avMode) {
+                        stabModes.append(mode)
+                    }
+                }
+            }
 
             result.append(
                 CameraFormatOption(
@@ -237,20 +325,18 @@ enum FormatCatalog {
                     minFPS: minFPS,
                     maxFPS: maxFPS,
                     isOpenGate4by3: isOG,
+                    isSixteenByNine: is16x9,
                     isBinned: format.isVideoBinned,
                     supportsP3D65: supportsP3,
-                    supportsNativeStabilization: supportsStab,
+                    supportedNativeStabilizations: stabModes,
                     mediaSubType: subType,
                     fieldOfView: format.videoFieldOfView
                 )
             )
         }
-
         return result
     }
 
-    /// Deduplicates identical `(width, height, maxFPS, isBinned)` entries for clean UI selection,
-    /// keeping the best underlying format (preferring P3 D65 and 420v).
     static func unlockedFormats(for device: AVCaptureDevice) -> [CameraFormatOption] {
         struct Key: Hashable {
             let width: Int32
@@ -293,7 +379,6 @@ enum FormatCatalog {
         }
     }
 
-    /// Selects the highest-resolution unbinned 4:3 Open Gate format (4032x3024 on iPhone 11 Pro).
     static func bestOpenGateFormat(
         for device: AVCaptureDevice,
         preferredFPS: Double = 30.0
@@ -302,25 +387,12 @@ enum FormatCatalog {
         guard !candidates.isEmpty else { return nil }
 
         let sorted = candidates.sorted { lhs, rhs in
-            // 1. Largest sensor readout (4032x3024)
-            if lhs.pixelCount != rhs.pixelCount {
-                return lhs.pixelCount > rhs.pixelCount
-            }
-            // 2. Unbinned preferred over binned
-            if lhs.isBinned != rhs.isBinned {
-                return !lhs.isBinned && rhs.isBinned
-            }
-            // 3. Supports requested FPS
+            if lhs.pixelCount != rhs.pixelCount { return lhs.pixelCount > rhs.pixelCount }
+            if lhs.isBinned != rhs.isBinned { return !lhs.isBinned && rhs.isBinned }
             let lhsSupportsFPS = lhs.maxFPS + 0.05 >= preferredFPS
             let rhsSupportsFPS = rhs.maxFPS + 0.05 >= preferredFPS
-            if lhsSupportsFPS != rhsSupportsFPS {
-                return lhsSupportsFPS && !rhsSupportsFPS
-            }
-            // 4. Higher max FPS
-            if abs(lhs.maxFPS - rhs.maxFPS) > 0.1 {
-                return lhs.maxFPS > rhs.maxFPS
-            }
-            // 5. Display P3 D65 & 420v preference
+            if lhsSupportsFPS != rhsSupportsFPS { return lhsSupportsFPS && !rhsSupportsFPS }
+            if abs(lhs.maxFPS - rhs.maxFPS) > 0.1 { return lhs.maxFPS > rhs.maxFPS }
             return qualityScore(lhs) > qualityScore(rhs)
         }
 
@@ -328,7 +400,40 @@ enum FormatCatalog {
         return (device.formats[best.id], best)
     }
 
-    /// Returns standard cinema/video FPS presets supported by the given format.
+    static func best16x9Format(
+        for device: AVCaptureDevice,
+        targetWidth: Int32,
+        preferredFPS: Double
+    ) -> (format: AVCaptureDevice.Format, option: CameraFormatOption)? {
+        let candidates = allFormats(for: device).filter(\.isSixteenByNine)
+        guard !candidates.isEmpty else { return nil }
+
+        let exactWidth = candidates.filter { $0.width == targetWidth }
+        let pool = exactWidth.isEmpty ? candidates : exactWidth
+
+        let sorted = pool.sorted { lhs, rhs in
+            let lhsSupportsFPS = lhs.maxFPS + 0.05 >= preferredFPS
+            let rhsSupportsFPS = rhs.maxFPS + 0.05 >= preferredFPS
+            if lhsSupportsFPS != rhsSupportsFPS { return lhsSupportsFPS && !rhsSupportsFPS }
+
+            // Prefer highest FPS capacity (e.g. 60fps for 4K, 60/120/240 for 1080p)
+            if abs(lhs.maxFPS - rhs.maxFPS) > 0.1 {
+                // Keep 60fps P3 unbinned preferred over binned 240fps unless high FPS was explicitly requested
+                if preferredFPS <= 60.05 {
+                    let lhsHigh = lhs.maxFPS <= 60.5
+                    let rhsHigh = rhs.maxFPS <= 60.5
+                    if lhsHigh != rhsHigh { return lhsHigh && !rhsHigh }
+                }
+                return lhs.maxFPS > rhs.maxFPS
+            }
+            if lhs.isBinned != rhs.isBinned { return !lhs.isBinned && rhs.isBinned }
+            return qualityScore(lhs) > qualityScore(rhs)
+        }
+
+        guard let best = sorted.first, best.id < device.formats.count else { return nil }
+        return (device.formats[best.id], best)
+    }
+
     static func supportedFPSPresets(for format: AVCaptureDevice.Format) -> [Double] {
         let standards: [Double] = [24.0, 25.0, 30.0, 48.0, 50.0, 60.0, 120.0, 240.0]
         let ranges = format.videoSupportedFrameRateRanges
@@ -349,8 +454,6 @@ enum FormatCatalog {
         return available
     }
 
-    /// Clamps `targetFPS` safely within `format.videoSupportedFrameRateRanges` so setting
-    /// `activeVideoMinFrameDuration` / `activeVideoMaxFrameDuration` never throws an exception.
     static func clampedFrameDuration(
         for targetFPS: Double,
         in format: AVCaptureDevice.Format
@@ -360,7 +463,6 @@ enum FormatCatalog {
             return (CMTime(value: 1, timescale: 30), 30.0)
         }
 
-        // Find a range that contains targetFPS, or the closest range.
         let matchingRange = ranges.first { range in
             targetFPS >= range.minFrameRate - 0.05 && targetFPS <= range.maxFrameRate + 0.05
         } ?? ranges.min { lhs, rhs in
@@ -370,11 +472,9 @@ enum FormatCatalog {
         }!
 
         let clampedFPS = min(max(targetFPS, matchingRange.minFrameRate), matchingRange.maxFrameRate)
-
-        // Exact rational CMTime when targeting integer FPS, clamped inside [minFrameDuration, maxFrameDuration].
         let candidateDuration: CMTime
         if abs(clampedFPS.rounded() - clampedFPS) < 0.01 {
-            candidateDuration = CMTime(value: 1, timescale: CMTimeScale(clampedFPS.rounded()))
+            candidateDuration = CMTime(value: 1, timescale: CMTimeScale(max(1, Int(clampedFPS.rounded()))))
         } else {
             candidateDuration = CMTime(seconds: 1.0 / clampedFPS, preferredTimescale: 600)
         }

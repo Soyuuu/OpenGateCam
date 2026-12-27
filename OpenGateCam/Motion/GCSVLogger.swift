@@ -1,0 +1,276 @@
+import Foundation
+
+// MARK: - GCSV Sidecar Mode (Anti Double-Stabilization)
+
+enum GCSVMode: String, CaseIterable, Identifiable, Sendable {
+    case auto
+    case alwaysOn
+    case off
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "Auto (Default)"
+        case .alwaysOn: return "Always On"
+        case .off: return "Off"
+        }
+    }
+
+    func shouldRecord(liveEISActive: Bool) -> Bool {
+        switch self {
+        case .auto: return !liveEISActive
+        case .alwaysOn: return true
+        case .off: return false
+        }
+    }
+}
+
+// MARK: - Rolling Shutter Readout Direction
+
+enum ReadoutDirection: Int, CaseIterable, Identifiable, Codable, Sendable {
+    case topToBottom = 0
+    case bottomToTop = 1
+    case leftToRight = 2
+    case rightToLeft = 3
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .topToBottom: return "0: Top → Bottom"
+        case .bottomToTop: return "1: Bottom → Top"
+        case .leftToRight: return "2: Left → Right (Landscape)"
+        case .rightToLeft: return "3: Right → Left (Landscape)"
+        }
+    }
+}
+
+// MARK: - Per-Lens Calibration (Persisted in UserDefaults)
+
+struct GCSVLensCalibration: Codable, Equatable, Sendable {
+    var readoutTimeMs: Double
+    var readoutDirection: ReadoutDirection
+    var orientation: String
+
+    static let `default` = GCSVLensCalibration(
+        readoutTimeMs: 10.5,
+        readoutDirection: .leftToRight,
+        orientation: "YxZ"
+    )
+}
+
+// MARK: - GCSVLogger (GYROFLOW IMU LOG v1.3, Async Non-Blocking, 200ms Pre/Post-Roll)
+
+final class GCSVLogger {
+    private let writerQueue = DispatchQueue(label: "com.opengatecam.gcsv.writer", qos: .utility)
+
+    private var fileHandle: FileHandle?
+    private var targetURL: URL?
+    private var isLogging = false
+    private var firstFramePTS: Double?
+    private var pendingLines: [String] = []
+    private var pendingPreFirstFrameSamples: [IMUMotionSample] = []
+    private var lastFlushTimestamp: Double = 0
+    private var headerWritten = false
+
+    private var currentVideoFileName: String = ""
+    private var currentLensInfo: String = "wide"
+    private var currentCalibration: GCSVLensCalibration = .default
+    private var liveEISWasActive: Bool = false
+
+    private weak var eisController: GyroEISController?
+
+    private let prePostRollSeconds: Double = 0.200 // 200 ms
+
+    init(eisController: GyroEISController) {
+        self.eisController = eisController
+    }
+
+    // MARK: - Per-Lens Calibration Persistence
+
+    static func calibration(for lens: CameraLens) -> GCSVLensCalibration {
+        let key = "opengatecam.gcsv.cal.\(lens.rawValue)"
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let decoded = try? JSONDecoder().decode(GCSVLensCalibration.self, from: data) else {
+            return .default
+        }
+        return decoded
+    }
+
+    static func saveCalibration(_ cal: GCSVLensCalibration, for lens: CameraLens) {
+        let key = "opengatecam.gcsv.cal.\(lens.rawValue)"
+        if let data = try? JSONEncoder().encode(cal) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    // MARK: - Lifecycle
+
+    func beginSession(
+        gcsvURL: URL,
+        videoFileName: String,
+        lens: CameraLens,
+        liveEISActive: Bool
+    ) {
+        let cal = Self.calibration(for: lens)
+        writerQueue.async { [weak self] in
+            guard let self else { return }
+            self.closeFileHandleLocked()
+
+            self.targetURL = gcsvURL
+            self.currentVideoFileName = videoFileName
+            self.currentLensInfo = lens.rawValue
+            self.currentCalibration = cal
+            self.liveEISWasActive = liveEISActive
+            self.firstFramePTS = nil
+            self.pendingLines.removeAll(keepingCapacity: true)
+            self.pendingPreFirstFrameSamples.removeAll(keepingCapacity: true)
+            self.headerWritten = false
+            self.lastFlushTimestamp = 0
+
+            FileManager.default.createFile(atPath: gcsvURL.path, contents: nil)
+            self.fileHandle = try? FileHandle(forWritingTo: gcsvURL)
+            self.isLogging = (self.fileHandle != nil)
+        }
+    }
+
+    /// Anchors time `t = 0` to the exact first video frame PTS and injects 200 ms pre-roll IMU samples.
+    func markFirstVideoFrame(ptsSeconds: Double) {
+        let preRollSamples = eisController?.samples(
+            from: ptsSeconds - prePostRollSeconds,
+            to: ptsSeconds
+        ) ?? []
+
+        writerQueue.async { [weak self] in
+            guard let self, self.isLogging, self.firstFramePTS == nil else { return }
+            self.firstFramePTS = ptsSeconds
+            self.writeHeaderLocked()
+
+            // Merge ring-buffer pre-roll + any samples received between beginSession and firstFramePTS
+            var merged = preRollSamples + self.pendingPreFirstFrameSamples
+            self.pendingPreFirstFrameSamples.removeAll()
+            merged.sort { $0.timestamp < $1.timestamp }
+
+            var lastT: Int64 = Int64.min
+            for sample in merged {
+                let tMicros = Int64(((sample.timestamp - ptsSeconds) * 1_000_000.0).rounded())
+                guard tMicros > lastT else { continue }
+                lastT = tMicros
+                self.pendingLines.append(Self.formatRow(tMicros: tMicros, sample: sample))
+            }
+            self.flushLocked()
+        }
+    }
+
+    /// Called from CoreMotion callback — never touches disk synchronously!
+    func appendMotionSample(_ sample: IMUMotionSample) {
+        writerQueue.async { [weak self] in
+            guard let self, self.isLogging else { return }
+
+            guard let anchor = self.firstFramePTS else {
+                self.pendingPreFirstFrameSamples.append(sample)
+                if self.pendingPreFirstFrameSamples.count > 120 {
+                    self.pendingPreFirstFrameSamples.removeFirst(self.pendingPreFirstFrameSamples.count - 120)
+                }
+                return
+            }
+
+            let tMicros = Int64(((sample.timestamp - anchor) * 1_000_000.0).rounded())
+            self.pendingLines.append(Self.formatRow(tMicros: tMicros, sample: sample))
+
+            // Batch flush roughly once per second (~100 samples at 100 Hz)
+            if sample.timestamp - self.lastFlushTimestamp >= 1.0 || self.pendingLines.count >= 100 {
+                self.flushLocked()
+                self.lastFlushTimestamp = sample.timestamp
+            }
+        }
+    }
+
+    /// Continues capturing for 200 ms post-roll after the last video frame, then flushes & closes.
+    func finishSessionWithPostRoll(completion: (() -> Void)? = nil) {
+        writerQueue.asyncAfter(deadline: .now() + prePostRollSeconds) { [weak self] in
+            guard let self else {
+                completion?()
+                return
+            }
+            if self.isLogging {
+                self.flushLocked()
+                self.isLogging = false
+            }
+            let wroteHeader = self.headerWritten
+            let urlToClean = self.targetURL
+            self.closeFileHandleLocked()
+            self.pendingLines.removeAll()
+            self.pendingPreFirstFrameSamples.removeAll()
+
+            if !wroteHeader, let url = urlToClean {
+                try? FileManager.default.removeItem(at: url)
+            }
+            DispatchQueue.main.async {
+                completion?()
+            }
+        }
+    }
+
+    // MARK: - Formatting & Disk I/O (writerQueue only)
+
+    private func writeHeaderLocked() {
+        guard !headerWritten else { return }
+        headerWritten = true
+
+        let noteText = liveEISWasActive
+            ? "iPhone 11 Pro Open Gate [LIVE_EIS_ACTIVE]"
+            : "iPhone 11 Pro Open Gate"
+        let unixTimestamp = Int64(Date().timeIntervalSince1970)
+        let readoutStr = String(format: "%.2f", currentCalibration.readoutTimeMs)
+
+        let header = """
+        GYROFLOW IMU LOG
+        version,1.3
+        id,OpenGateCam
+        orientation,\(currentCalibration.orientation)
+        note,\(noteText)
+        fwversion,iOS
+        timestamp,\(unixTimestamp)
+        vendor,Apple
+        videofilename,\(currentVideoFileName)
+        lens_info,\(currentLensInfo)
+        frame_readout_time,\(readoutStr)
+        frame_readout_direction,\(currentCalibration.readoutDirection.rawValue)
+        tscale,0.000001
+        gscale,0.00001
+        ascale,0.00001
+        t,gx,gy,gz,ax,ay,az\n
+        """
+
+        if let data = header.data(using: .utf8) {
+            try? fileHandle?.write(contentsOf: data)
+        }
+    }
+
+    private func flushLocked() {
+        guard !pendingLines.isEmpty, let handle = fileHandle else { return }
+        let chunk = pendingLines.joined(separator: "\n") + "\n"
+        pendingLines.removeAll(keepingCapacity: true)
+        if let data = chunk.data(using: .utf8) {
+            try? handle.write(contentsOf: data)
+        }
+    }
+
+    private func closeFileHandleLocked() {
+        try? fileHandle?.synchronize()
+        try? fileHandle?.close()
+        fileHandle = nil
+    }
+
+    private static func formatRow(tMicros: Int64, sample: IMUMotionSample) -> String {
+        let gx = Int((sample.rotationRate.x * 100_000.0).rounded())
+        let gy = Int((sample.rotationRate.y * 100_000.0).rounded())
+        let gz = Int((sample.rotationRate.z * 100_000.0).rounded())
+        let ax = Int((sample.totalAcceleration.x * 100_000.0).rounded())
+        let ay = Int((sample.totalAcceleration.y * 100_000.0).rounded())
+        let az = Int((sample.totalAcceleration.z * 100_000.0).rounded())
+        return "\(tMicros),\(gx),\(gy),\(gz),\(ax),\(ay),\(az)"
+    }
+}

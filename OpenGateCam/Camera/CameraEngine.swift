@@ -3,6 +3,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import QuartzCore
+import simd
 import UIKit
 
 // MARK: - Active Session Configuration Snapshot
@@ -15,8 +16,21 @@ struct CameraConfigurationSnapshot: Sendable {
     let supportedFPSPresets: [Double]
     let unlockedFormats: [CameraFormatOption]
     let colorSpaceName: String
-    let stabilizationLabel: String
+    let activeNativeStabilization: NativeISPStabilizationMode
+    let supportedNativeStabilizations: [NativeISPStabilizationMode]
     let isOpenGate4by3: Bool
+    let bounds: DeviceControlBounds
+}
+
+// MARK: - Live Telemetry Packet
+
+struct CameraTelemetry: Sendable {
+    let iso: Float
+    let shutterSeconds: Double
+    let wbKelvin: Float
+    let wbTint: Float
+    let focusPosition: Float
+    let measuredFPS: Double
 }
 
 // MARK: - CameraEngine Errors
@@ -33,7 +47,7 @@ enum CameraEngineError: LocalizedError {
         case .deviceUnavailable(let lens):
             return "Lensa fisik \(lens.label) tidak ditemukan di perangkat ini."
         case .formatUnavailable:
-            return "Format Open Gate 4:3 tidak tersedia pada lensa terpilih."
+            return "Format yang diminta tidak tersedia pada lensa terpilih."
         case .audioInputFailed(let error):
             return "Gagal inisialisasi input audio: \(error.localizedDescription)"
         case .videoInputFailed(let error):
@@ -63,56 +77,41 @@ final class CameraEngine: NSObject {
     private var isConfigured = false
     private var isRotationLocked = false
     private var currentRotationAngle: CGFloat = 0.0
+    private var currentBaseFPS: Double = 24.0
+    private var currentManualParams = ManualControlParameters()
+    private var activeHorizontalFOV: Float = 66.0
 
-    // Telemetry throttling (~4 Hz)
     private var lastTelemetryTime: CFTimeInterval = 0
     private var frameCounterWindowStart: CFTimeInterval = 0
     private var framesInWindow: Int = 0
 
-    // Callbacks (set once during AppState wiring)
-    var onVideoSampleBuffer: ((CMSampleBuffer) -> Void)?
+    // Callbacks
+    var onVideoSampleBuffer: ((CMSampleBuffer, Float, simd_float3x3?) -> Void)?
     var onAudioSampleBuffer: ((CMSampleBuffer) -> Void)?
     var onDroppedFrame: (() -> Void)?
-    var onTelemetryUpdate: ((Float, Double, Double) -> Void)? // (iso, shutterSeconds, measuredFPS)
+    var onTelemetryUpdate: ((CameraTelemetry) -> Void)?
 
     override init() {
         super.init()
         // Rule #4: Never let AVCaptureSession overwrite app audio session / external mic routing.
         session.automaticallyConfiguresApplicationAudioSession = false
-        // Allow manual P3 D65 activeColorSpace configuration without AVFoundation throwing.
+        // Allow manual Display P3 D65 activeColorSpace configuration.
         session.automaticallyConfiguresCaptureDeviceForWideColor = false
     }
-
-    // MARK: - Device Discovery
 
     static func discoverAvailableLenses() -> [CameraLens] {
         CameraLens.allCases.filter { $0.physicalDevice() != nil }
     }
 
-    // MARK: - Audio Session Setup (Phase 1 Foundation)
-
-    private func configureAudioSessionIfNeeded() {
-        let audioSession = AVAudioSession.sharedInstance()
-        do {
-            try audioSession.setCategory(
-                .playAndRecord,
-                mode: .videoRecording,
-                options: [.allowBluetooth, .defaultToSpeaker]
-            )
-            try audioSession.setPreferredSampleRate(48_000)
-            try audioSession.setActive(true)
-        } catch {
-            // Non-fatal in Phase 1; camera video still functions if mic permission was denied.
-        }
-    }
-
-    // MARK: - Session Configuration & Switching
+    // MARK: - Session Configuration & Reconfiguration
 
     func configureAndStart(
         lens: CameraLens,
         mode: CaptureMode,
         targetFPS: Double,
         unlockedFormatID: Int?,
+        nativeStabilization: NativeISPStabilizationMode,
+        manualParams: ManualControlParameters,
         interfaceOrientation: UIInterfaceOrientation,
         completion: @escaping (Result<CameraConfigurationSnapshot, Error>) -> Void
     ) {
@@ -120,14 +119,17 @@ final class CameraEngine: NSObject {
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.currentRotationAngle = desiredAngle
-            self.configureAudioSessionIfNeeded()
+            self.currentManualParams = manualParams
+            self.currentBaseFPS = targetFPS
 
             do {
                 let snapshot = try self.applyConfigurationLocked(
                     lens: lens,
                     mode: mode,
                     targetFPS: targetFPS,
-                    unlockedFormatID: unlockedFormatID
+                    unlockedFormatID: unlockedFormatID,
+                    nativeStabilization: nativeStabilization,
+                    manualParams: manualParams
                 )
                 if !self.session.isRunning {
                     self.session.startRunning()
@@ -148,6 +150,8 @@ final class CameraEngine: NSObject {
         mode: CaptureMode,
         targetFPS: Double,
         unlockedFormatID: Int?,
+        nativeStabilization: NativeISPStabilizationMode,
+        manualParams: ManualControlParameters,
         interfaceOrientation: UIInterfaceOrientation,
         completion: @escaping (Result<CameraConfigurationSnapshot, Error>) -> Void
     ) {
@@ -155,13 +159,17 @@ final class CameraEngine: NSObject {
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.currentRotationAngle = desiredAngle
+            self.currentManualParams = manualParams
+            self.currentBaseFPS = targetFPS
 
             do {
                 let snapshot = try self.applyConfigurationLocked(
                     lens: lens,
                     mode: mode,
                     targetFPS: targetFPS,
-                    unlockedFormatID: unlockedFormatID
+                    unlockedFormatID: unlockedFormatID,
+                    nativeStabilization: nativeStabilization,
+                    manualParams: manualParams
                 )
                 DispatchQueue.main.async {
                     completion(.success(snapshot))
@@ -170,6 +178,56 @@ final class CameraEngine: NSObject {
                 DispatchQueue.main.async {
                     completion(.failure(error))
                 }
+            }
+        }
+    }
+
+    /// Live lightweight manual control update (can run during preview or recording without reconfiguring session).
+    func applyManualControls(
+        _ params: ManualControlParameters,
+        baseFPS: Double,
+        completion: ((Double) -> Void)? = nil
+    ) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentVideoDevice else { return }
+            self.currentManualParams = params
+            self.currentBaseFPS = baseFPS
+
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                let actualFPS = ManualControls.apply(params, baseFPS: baseFPS, to: device)
+                if let completion {
+                    DispatchQueue.main.async { completion(actualFPS) }
+                }
+            } catch {
+                // Ignore transient lock failure
+            }
+        }
+    }
+
+    /// Tap-to-focus / tap-to-expose at normalized point in `[0, 1]`.
+    func setPointOfInterest(_ normalizedPoint: CGPoint, lockExposure: Bool = false) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentVideoDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+
+                if device.isFocusPointOfInterestSupported && !self.currentManualParams.isFocusManual {
+                    device.focusPointOfInterest = normalizedPoint
+                    if device.isFocusModeSupported(.autoFocus) {
+                        device.focusMode = .autoFocus
+                    }
+                }
+                if device.isExposurePointOfInterestSupported && !self.currentManualParams.isExposureManual {
+                    device.exposurePointOfInterest = normalizedPoint
+                    if device.isExposureModeSupported(lockExposure ? .autoExpose : .continuousAutoExposure) {
+                        device.exposureMode = lockExposure ? .autoExpose : .continuousAutoExposure
+                    }
+                }
+            } catch {
+                // Non-fatal
             }
         }
     }
@@ -188,8 +246,6 @@ final class CameraEngine: NSObject {
         }
     }
 
-    /// Updates iOS 17 `videoRotationAngle` when rotating between Landscape Left & Landscape Right.
-    /// Ignored while recording is active so video frame orientation never flips mid-clip.
     func updateInterfaceOrientation(_ orientation: UIInterfaceOrientation) {
         let angle = Self.rotationAngle(for: orientation)
         sessionQueue.async { [weak self] in
@@ -214,26 +270,23 @@ final class CameraEngine: NSObject {
         return settings
     }
 
-    /// Maps landscape UI orientation to rear camera `AVCaptureConnection.videoRotationAngle` (iOS 17+).
-    /// Rear camera native sensor buffer (`0°`) aligns with `.landscapeRight` (Lightning port on right).
     static func rotationAngle(for orientation: UIInterfaceOrientation) -> CGFloat {
         switch orientation {
-        case .landscapeLeft:
-            return 180.0
-        case .landscapeRight:
-            return 0.0
-        default:
-            return 0.0
+        case .landscapeLeft: return 180.0
+        case .landscapeRight: return 0.0
+        default: return 0.0
         }
     }
 
-    // MARK: - Core Configuration (Must run on `sessionQueue`)
+    // MARK: - Core Configuration (`sessionQueue`)
 
     private func applyConfigurationLocked(
         lens: CameraLens,
         mode: CaptureMode,
         targetFPS: Double,
-        unlockedFormatID: Int?
+        unlockedFormatID: Int?,
+        nativeStabilization: NativeISPStabilizationMode,
+        manualParams: ManualControlParameters
     ) throws -> CameraConfigurationSnapshot {
         guard let device = lens.physicalDevice() else {
             throw CameraEngineError.deviceUnavailable(lens)
@@ -242,12 +295,23 @@ final class CameraEngine: NSObject {
         let unlocked = FormatCatalog.unlockedFormats(for: device)
         let chosenPair: (format: AVCaptureDevice.Format, option: CameraFormatOption)
 
-        if mode.isOpenGatePreset {
+        switch mode {
+        case .openGate4K, .openGate3K, .openGate2K:
             guard let bestOG = FormatCatalog.bestOpenGateFormat(for: device, preferredFPS: targetFPS) else {
                 throw CameraEngineError.formatUnavailable
             }
             chosenPair = bestOG
-        } else {
+        case .uhd16x9:
+            guard let best4K = FormatCatalog.best16x9Format(for: device, targetWidth: 3840, preferredFPS: targetFPS) else {
+                throw CameraEngineError.formatUnavailable
+            }
+            chosenPair = best4K
+        case .fhd16x9:
+            guard let best1080 = FormatCatalog.best16x9Format(for: device, targetWidth: 1920, preferredFPS: targetFPS) else {
+                throw CameraEngineError.formatUnavailable
+            }
+            chosenPair = best1080
+        case .allUnlocked:
             if let requestedID = unlockedFormatID,
                requestedID >= 0,
                requestedID < device.formats.count,
@@ -263,10 +327,9 @@ final class CameraEngine: NSObject {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
 
-        // Mandatory when configuring `device.activeFormat` directly.
         session.sessionPreset = .inputPriority
 
-        // 1. Switch physical video input if needed
+        // 1. Physical video input
         if currentVideoDevice?.uniqueID != device.uniqueID {
             if let existingInput = currentVideoInput {
                 session.removeInput(existingInput)
@@ -286,7 +349,7 @@ final class CameraEngine: NSObject {
             currentVideoDevice = device
         }
 
-        // 2. Attach video output once
+        // 2. Video output
         if !session.outputs.contains(videoDataOutput) {
             videoDataOutput.alwaysDiscardsLateVideoFrames = true
             videoDataOutput.setSampleBufferDelegate(self, queue: videoDataQueue)
@@ -295,7 +358,6 @@ final class CameraEngine: NSObject {
             }
         }
 
-        // Request 8-bit 4:2:0 YCbCr bi-planar format (native A13 ISP readout, zero-copy to Metal)
         let preferredSubType = chosenPair.option.mediaSubType
         if videoDataOutput.availableVideoPixelFormatTypes.contains(preferredSubType) {
             videoDataOutput.videoSettings = [
@@ -307,7 +369,7 @@ final class CameraEngine: NSObject {
             ]
         }
 
-        // 3. Attach audio input & output once (non-fatal if audio unavailable)
+        // 3. Audio input & output
         if currentAudioInput == nil,
            let audioDevice = AVCaptureDevice.default(for: .audio),
            let audioInput = try? AVCaptureDeviceInput(device: audioDevice),
@@ -323,16 +385,16 @@ final class CameraEngine: NSObject {
             }
         }
 
-        // 4. Lock device and apply activeFormat, FPS, P3 D65, HDR OFF, Global Tone Mapping OFF
+        // 4. Configure device format, color space, HDR/GTM off, and manual controls
         let colorSpaceName: String
         let actualFPS: Double
+        let bounds: DeviceControlBounds
         do {
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
 
             device.activeFormat = chosenPair.format
 
-            // Disable ISP HDR & global tone mapping for clean manual / future Log pipeline
             device.automaticallyAdjustsVideoHDREnabled = false
             if device.activeFormat.isVideoHDRSupported {
                 device.isVideoHDREnabled = false
@@ -341,7 +403,6 @@ final class CameraEngine: NSObject {
                 device.isGlobalToneMappingEnabled = false
             }
 
-            // Select Display P3 D65 when supported
             if device.activeFormat.supportedColorSpaces.contains(.P3_D65) {
                 device.activeColorSpace = .P3_D65
                 colorSpaceName = "P3 D65"
@@ -350,29 +411,27 @@ final class CameraEngine: NSObject {
                 colorSpaceName = "Rec.709 / sRGB"
             }
 
-            // Safely clamp frame duration within format's supported range
-            let (frameDuration, clampedFPS) = FormatCatalog.clampedFrameDuration(
-                for: targetFPS,
-                in: chosenPair.format
-            )
-            device.activeVideoMinFrameDuration = frameDuration
-            device.activeVideoMaxFrameDuration = frameDuration
-            actualFPS = clampedFPS
+            actualFPS = ManualControls.apply(manualParams, baseFPS: targetFPS, to: device)
+            bounds = DeviceControlBounds.from(device: device)
+            activeHorizontalFOV = chosenPair.format.videoFieldOfView
         } catch {
             throw CameraEngineError.lockFailed(error)
         }
 
-        // 5. Configure video connection: stabilization strictly OFF in Open Gate 4:3, plus iOS 17 rotation angle
-        let stabilizationLabel: String
+        // 5. Connection stabilization (strictly OFF in Open Gate 4:3; optional in 16:9) + iOS 17 rotation angle
+        let resolvedNativeStab: NativeISPStabilizationMode
         if let videoConnection = videoDataOutput.connection(with: .video) {
             if chosenPair.option.isOpenGate4by3 {
                 videoConnection.preferredVideoStabilizationMode = .off
-                stabilizationLabel = "Off (Open Gate)"
+                resolvedNativeStab = .off
+            } else if chosenPair.option.supportedNativeStabilizations.contains(nativeStabilization) {
+                videoConnection.preferredVideoStabilizationMode = nativeStabilization.avMode
+                resolvedNativeStab = nativeStabilization
             } else {
-                // Phase 1 defaults ISP stabilization to Off; Phase 2/Settings adds optional 16:9 fallback.
                 videoConnection.preferredVideoStabilizationMode = .off
-                stabilizationLabel = "Off"
+                resolvedNativeStab = .off
             }
+
             if videoConnection.isVideoRotationAngleSupported(currentRotationAngle) {
                 videoConnection.videoRotationAngle = currentRotationAngle
             }
@@ -380,7 +439,7 @@ final class CameraEngine: NSObject {
                 videoConnection.isCameraIntrinsicMatrixDeliveryEnabled = true
             }
         } else {
-            stabilizationLabel = "Off"
+            resolvedNativeStab = .off
         }
 
         isConfigured = true
@@ -394,8 +453,10 @@ final class CameraEngine: NSObject {
             supportedFPSPresets: fpsPresets,
             unlockedFormats: unlocked,
             colorSpaceName: colorSpaceName,
-            stabilizationLabel: stabilizationLabel,
-            isOpenGate4by3: chosenPair.option.isOpenGate4by3
+            activeNativeStabilization: resolvedNativeStab,
+            supportedNativeStabilizations: chosenPair.option.supportedNativeStabilizations,
+            isOpenGate4by3: chosenPair.option.isOpenGate4by3,
+            bounds: bounds
         )
     }
 
@@ -405,9 +466,23 @@ final class CameraEngine: NSObject {
             connection.videoRotationAngle = angle
         }
     }
+
+    private static func extractIntrinsicMatrix(from sampleBuffer: CMSampleBuffer) -> simd_float3x3? {
+        guard let attachment = CMGetAttachment(
+            sampleBuffer,
+            key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
+            attachmentModeOut: nil
+        ) as? Data,
+        attachment.count >= MemoryLayout<matrix_float3x3>.size else {
+            return nil
+        }
+        return attachment.withUnsafeBytes { ptr in
+            ptr.load(as: matrix_float3x3.self)
+        }
+    }
 }
 
-// MARK: - AVCaptureVideoDataOutputSampleBufferDelegate & Audio Delegate
+// MARK: - Sample Buffer Delegates
 
 extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     func captureOutput(
@@ -417,7 +492,8 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
     ) {
         if output === videoDataOutput {
             autoreleasepool {
-                onVideoSampleBuffer?(sampleBuffer)
+                let intrinsics = Self.extractIntrinsicMatrix(from: sampleBuffer)
+                onVideoSampleBuffer?(sampleBuffer, activeHorizontalFOV, intrinsics)
                 emitThrottledTelemetryIfNeeded()
             }
         } else if output === audioDataOutput {
@@ -453,8 +529,15 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
         lastTelemetryTime = now
 
         guard let device = currentVideoDevice else { return }
-        let iso = device.iso
-        let shutter = CMTimeGetSeconds(device.exposureDuration)
-        onTelemetryUpdate?(iso, shutter, measuredFPS)
+        let wb = ManualControls.kelvinAndTint(from: device)
+        let telemetry = CameraTelemetry(
+            iso: device.iso,
+            shutterSeconds: CMTimeGetSeconds(device.exposureDuration),
+            wbKelvin: wb.kelvin,
+            wbTint: wb.tint,
+            focusPosition: device.lensPosition,
+            measuredFPS: measuredFPS
+        )
+        onTelemetryUpdate?(telemetry)
     }
 }

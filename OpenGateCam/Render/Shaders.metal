@@ -6,16 +6,43 @@ struct VertexOut {
     float2 uv;
 };
 
-struct RenderUniforms {
-    float3x3 homography;   // Identity in Phase 1; K * R_comp * inverse(K) in Phase 2 (Gyro-EIS)
-    float2 uvScale;        // Aspect-fit scale (preview) or EIS crop scale (record)
-    float2 uvOffset;       // Reserved offset (0, 0)
-    float2 sourceSize;     // Source luma dimensions (width, height)
-    uint isFullRange;      // 1 = 420f (full range), 0 = 420v (video range)
-    uint useBicubic;       // 1 = 5-tap Catmull-Rom downscale, 0 = hardware bilinear
+struct LogShaderParams {
+    float R0;
+    float Rt;
+    float c;
+    float beta;
+    float gamma;
+    float delta;
+    float pad0;
+    float pad1;
 };
 
-// Full-screen triangle vertex shader (3 vertices, zero vertex buffer overhead).
+struct PipelineUniforms {
+    float3x3 homography;        // offset 0   (48 bytes)
+    float3x3 gamutMatrix;       // offset 48  (48 bytes)
+    LogShaderParams logParams;  // offset 96  (32 bytes)
+    float3 lutDomainMin;        // offset 128 (16 bytes)
+    float3 lutDomainMax;        // offset 144 (16 bytes)
+    float3 peakingColor;        // offset 160 (16 bytes)
+    float2 uvScale;             // offset 176 (8 bytes)  - aspect-fit scale (preview) or (1,1) (record)
+    float2 eisScale;            // offset 184 (8 bytes)  - EIS crop scale (1.00 / 0.95 / 0.90 / 0.85)
+    float2 sourceSize;          // offset 192 (8 bytes)
+    float temporalWeight;       // offset 200 (4 bytes)  - 0 = off, else blend factor for new frame (1/N)
+    float zebraThreshold;       // offset 204 (4 bytes)  - 0.70..1.00
+    float peakingThreshold;     // offset 208 (4 bytes)
+    float timeSeconds;          // offset 212 (4 bytes)
+    uint isFullRange;           // offset 216 (4 bytes)
+    uint useBicubic;            // offset 220 (4 bytes)
+    uint enableLog;             // offset 224 (4 bytes)
+    uint enableLUT;             // offset 228 (4 bytes)
+    uint lutSize;               // offset 232 (4 bytes)
+    uint enableZebra;           // offset 236 (4 bytes)
+    uint enablePeaking;         // offset 240 (4 bytes)
+    uint enableFalseColor;      // offset 244 (4 bytes)
+    uint isRecordPass;          // offset 248 (4 bytes)
+    uint useBT2020YCbCr;        // offset 252 (4 bytes)
+};                              // Total: 256 bytes, align 16
+
 vertex VertexOut fullscreenVertex(uint vid [[vertex_id]]) {
     const float2 positions[3] = {
         float2(-1.0f,  1.0f),
@@ -34,7 +61,17 @@ vertex VertexOut fullscreenVertex(uint vid [[vertex_id]]) {
     return out;
 }
 
-// Optimized 5-tap Catmull-Rom bicubic sampling for crisp 4K -> 3K/2K Open Gate downscaling.
+// MARK: - Gyro-EIS Homography Warp
+
+inline float2 warpEISUV(float2 uv, constant PipelineUniforms& u) {
+    float2 centered = (uv - 0.5f) * u.eisScale + 0.5f;
+    float3 proj = u.homography * float3(centered, 1.0f);
+    float2 warped = proj.xy / max(proj.z, 1e-5f);
+    return clamp(warped, float2(0.0f), float2(1.0f));
+}
+
+// MARK: - 5-Tap Catmull-Rom Bicubic Luma Sampling
+
 inline float sampleLumaBicubic(
     texture2d<float, access::sample> tex,
     sampler s,
@@ -59,11 +96,11 @@ inline float sampleLumaBicubic(
     float2 tc12 = (tc1 + w2 / max(w12, float2(1e-5f))) * invTexSize;
 
     float result = 0.0f;
-    result += tex.sample(s, float2(tc12.x, tc0.y)).r * (w12.x * w0.y);
-    result += tex.sample(s, float2(tc0.x, tc12.y)).r * (w0.x * w12.y);
-    result += tex.sample(s, float2(tc12.x, tc12.y)).r * (w12.x * w12.y);
-    result += tex.sample(s, float2(tc3.x, tc12.y)).r * (w3.x * w12.y);
-    result += tex.sample(s, float2(tc12.x, tc3.y)).r * (w12.x * w3.y);
+    result += tex.sample(s, float2(tc12.x, tc0.y), level(0.0f)).r * (w12.x * w0.y);
+    result += tex.sample(s, float2(tc0.x, tc12.y), level(0.0f)).r * (w0.x * w12.y);
+    result += tex.sample(s, float2(tc12.x, tc12.y), level(0.0f)).r * (w12.x * w12.y);
+    result += tex.sample(s, float2(tc3.x, tc12.y), level(0.0f)).r * (w3.x * w12.y);
+    result += tex.sample(s, float2(tc12.x, tc3.y), level(0.0f)).r * (w12.x * w3.y);
 
     float weightSum =
         (w12.x * w0.y) +
@@ -75,7 +112,8 @@ inline float sampleLumaBicubic(
     return result / max(weightSum, 1e-5f);
 }
 
-// BT.709 / Display P3 D65 YCbCr -> RGB conversion (supports both 420v and 420f).
+// MARK: - Color Space Conversion & Pluggable Software Log + 3D LUT
+
 inline float3 ycbcrToRGB(float ySample, float2 cbcrSample, uint isFullRange) {
     float y;
     float cb;
@@ -98,37 +136,243 @@ inline float3 ycbcrToRGB(float ySample, float2 cbcrSample, uint isFullRange) {
     return clamp(float3(r, g, b), 0.0f, 1.0f);
 }
 
-fragment float4 passthroughYCbCrFragment(
-    VertexOut in [[stage_in]],
-    texture2d<float, access::sample> lumaTexture [[texture(0)]],
-    texture2d<float, access::sample> chromaTexture [[texture(1)]],
-    constant RenderUniforms& u [[buffer(0)]]
-) {
-    constexpr sampler linearSampler(
-        coord::normalized,
-        address::clamp_to_edge,
-        filter::linear
-    );
-
-    float2 scaledUV = (in.uv - 0.5f) * u.uvScale + 0.5f + u.uvOffset;
-
-    // Outside active aspect-fit frame (letterbox/pillarbox in preview)
-    if (scaledUV.x < 0.0f || scaledUV.x > 1.0f || scaledUV.y < 0.0f || scaledUV.y > 1.0f) {
-        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+// Inverse Rec.709 / Display P3 transfer function -> Linear Scene Light
+inline float inverseRec709Channel(float v) {
+    if (v < 0.081f) {
+        return v / 4.5f;
     }
+    return pow((v + 0.099f) / 1.099f, 1.0f / 0.45f);
+}
 
-    float3 projected = u.homography * float3(scaledUV, 1.0f);
-    float2 warpedUV = clamp(projected.xy / max(projected.z, 1e-5f), float2(0.0f), float2(1.0f));
+inline float3 linearizeRec709(float3 rgb) {
+    return float3(
+        inverseRec709Channel(rgb.r),
+        inverseRec709Channel(rgb.g),
+        inverseRec709Channel(rgb.b)
+    );
+}
+
+inline float encodeLogChannel(float R, LogShaderParams p) {
+    if (R >= p.Rt) {
+        return p.gamma * log2(R + p.beta) + p.delta;
+    } else if (R >= p.R0) {
+        float d = R - p.R0;
+        return p.c * d * d;
+    }
+    return 0.0f;
+}
+
+inline float3 applyLUT3D(
+    float3 rgb,
+    texture3d<float, access::sample> lutTex,
+    uint size,
+    float3 domainMin,
+    float3 domainMax
+) {
+    constexpr sampler trilinear(coord::normalized, address::clamp_to_edge, filter::linear);
+    float3 normalized = (rgb - domainMin) / max(domainMax - domainMin, float3(1e-5f));
+    float s = float(max(size, 2u));
+    float3 uvw = clamp(normalized, 0.0f, 1.0f) * ((s - 1.0f) / s) + (0.5f / s);
+    return clamp(lutTex.sample(trilinear, uvw, level(0.0f)).rgb, 0.0f, 1.0f);
+}
+
+// Shared single-pass color evaluation (EIS -> Scale -> Temporal Blend -> Log -> 3D LUT)
+inline float3 evaluateColorPipeline(
+    float2 frameUV,
+    texture2d<float, access::sample> lumaTex,
+    texture2d<float, access::sample> chromaTex,
+    texture3d<float, access::sample> lutTex,
+    texture2d<float, access::sample> prevTex,
+    constant PipelineUniforms& u,
+    sampler linearSampler
+) {
+    float2 warpedUV = warpEISUV(frameUV, u);
 
     float luma;
     if (u.useBicubic != 0u) {
-        luma = sampleLumaBicubic(lumaTexture, linearSampler, warpedUV, u.sourceSize);
+        luma = sampleLumaBicubic(lumaTex, linearSampler, warpedUV, u.sourceSize);
     } else {
-        luma = lumaTexture.sample(linearSampler, warpedUV).r;
+        luma = lumaTex.sample(linearSampler, warpedUV, level(0.0f)).r;
     }
 
-    float2 chroma = chromaTexture.sample(linearSampler, warpedUV).rg;
+    float2 chroma = chromaTex.sample(linearSampler, warpedUV, level(0.0f)).rg;
     float3 rgb = ycbcrToRGB(luma, chroma, u.isFullRange);
 
+    // Optional Slow Shutter Temporal Frame Blending (before Log/LUT)
+    if (u.temporalWeight > 0.0f && u.temporalWeight < 0.999f) {
+        float3 prevRGB = prevTex.sample(linearSampler, frameUV, level(0.0f)).rgb;
+        rgb = mix(prevRGB, rgb, u.temporalWeight);
+    }
+
+    // Optional Software Log (Linearize -> Display P3 to Target Gamut -> Log OETF)
+    if (u.enableLog != 0u) {
+        float3 lin = linearizeRec709(rgb);
+        float3 targetLin = max(u.gamutMatrix * lin, float3(u.logParams.R0));
+        rgb = clamp(float3(
+            encodeLogChannel(targetLin.r, u.logParams),
+            encodeLogChannel(targetLin.g, u.logParams),
+            encodeLogChannel(targetLin.b, u.logParams)
+        ), 0.0f, 1.0f);
+    }
+
+    // Optional 3D LUT (.cube)
+    if (u.enableLUT != 0u && u.lutSize >= 17u) {
+        rgb = applyLUT3D(rgb, lutTex, u.lutSize, u.lutDomainMin, u.lutDomainMax);
+    }
+
+    return rgb;
+}
+
+// MARK: - Preview-Only Monitoring Overlays (False Color, Focus Peaking, Zebra)
+
+inline float3 falseColorForIRE(float ire) {
+    if (ire < 0.02f) return float3(0.45f, 0.00f, 0.70f);  // Crushed Black (Purple)
+    if (ire < 0.10f) return float3(0.05f, 0.25f, 0.90f);  // Deep Shadow (Blue)
+    if (ire < 0.22f) return float3(0.00f, 0.65f, 0.85f);  // Shadow (Cyan)
+    if (ire < 0.38f) return float3(0.28f, 0.28f, 0.28f);  // Dark Grey
+    if (ire < 0.43f) return float3(0.15f, 0.85f, 0.25f);  // 18% Middle Grey (Green)
+    if (ire < 0.52f) return float3(0.50f, 0.50f, 0.50f);  // Mid Grey
+    if (ire < 0.58f) return float3(0.95f, 0.55f, 0.72f);  // Skin Tone (Pink)
+    if (ire < 0.72f) return float3(0.72f, 0.72f, 0.72f);  // Light Grey
+    if (ire < 0.85f) return float3(0.95f, 0.88f, 0.10f);  // High Highlight (Yellow)
+    if (ire < 0.95f) return float3(0.98f, 0.48f, 0.05f);  // Near Clip (Orange)
+    return float3(0.98f, 0.08f, 0.08f);                   // Clipped (Red)
+}
+
+inline float sampleEdgeMagnitude(
+    texture2d<float, access::sample> lumaTex,
+    sampler s,
+    float2 uv,
+    float2 texSize
+) {
+    float2 texelStep = 1.5f / max(texSize, float2(1.0f));
+    float tl = lumaTex.sample(s, uv + float2(-texelStep.x, -texelStep.y), level(0.0f)).r;
+    float tc = lumaTex.sample(s, uv + float2( 0.0f,        -texelStep.y), level(0.0f)).r;
+    float tr = lumaTex.sample(s, uv + float2( texelStep.x, -texelStep.y), level(0.0f)).r;
+    float ml = lumaTex.sample(s, uv + float2(-texelStep.x,  0.0f       ), level(0.0f)).r;
+    float mr = lumaTex.sample(s, uv + float2( texelStep.x,  0.0f       ), level(0.0f)).r;
+    float bl = lumaTex.sample(s, uv + float2(-texelStep.x,  texelStep.y), level(0.0f)).r;
+    float bc = lumaTex.sample(s, uv + float2( 0.0f,         texelStep.y), level(0.0f)).r;
+    float br = lumaTex.sample(s, uv + float2( texelStep.x,  texelStep.y), level(0.0f)).r;
+
+    float gx = -tl - 2.0f * ml - bl + tr + 2.0f * mr + br;
+    float gy = -tl - 2.0f * tc - tr + bl + 2.0f * bc + br;
+    return sqrt(gx * gx + gy * gy);
+}
+
+// MARK: - Fragment Shader (BGRA Record, Preview, Temporal Update & 320x240 Scopes)
+
+fragment float4 mainCameraFragment(
+    VertexOut in [[stage_in]],
+    texture2d<float, access::sample> lumaTex [[texture(0)]],
+    texture2d<float, access::sample> chromaTex [[texture(1)]],
+    texture3d<float, access::sample> lutTex [[texture(2)]],
+    texture2d<float, access::sample> prevTex [[texture(3)]],
+    constant PipelineUniforms& u [[buffer(0)]]
+) {
+    constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+
+    float2 frameUV = (in.uv - 0.5f) * u.uvScale + 0.5f;
+    if (frameUV.x < 0.0f || frameUV.x > 1.0f || frameUV.y < 0.0f || frameUV.y > 1.0f) {
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+
+    float3 rgb = evaluateColorPipeline(frameUV, lumaTex, chromaTex, lutTex, prevTex, u, linearSampler);
+
+    // Assist overlays are strictly preview-only (never baked into record or scopes)
+    if (u.isRecordPass == 0u) {
+        float lumaIRE = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+
+        if (u.enableFalseColor != 0u) {
+            rgb = falseColorForIRE(lumaIRE);
+        }
+
+        if (u.enablePeaking != 0u) {
+            float2 warpedUV = warpEISUV(frameUV, u);
+            float edge = sampleEdgeMagnitude(lumaTex, linearSampler, warpedUV, u.sourceSize);
+            if (edge > u.peakingThreshold) {
+                rgb = mix(rgb, u.peakingColor, 0.85f);
+            }
+        }
+
+        if (u.enableZebra != 0u && lumaIRE >= u.zebraThreshold) {
+            float stripe = sin((in.position.x + in.position.y) * 0.55f + u.timeSeconds * 6.0f);
+            if (stripe > 0.0f) {
+                rgb = mix(rgb, float3(1.0f, 1.0f, 1.0f), 0.75f);
+            } else {
+                rgb = mix(rgb, float3(0.05f, 0.05f, 0.05f), 0.75f);
+            }
+        }
+    }
+
     return float4(rgb, 1.0f);
+}
+
+// MARK: - Single-Pass 10-bit YCbCr (x420) Compute Kernel for HEVC 10-bit (Main10)
+
+inline float3 rgbToYCbCrNormalized(float3 rgb, uint useBT2020) {
+    float y;
+    float cb;
+    float cr;
+    if (useBT2020 != 0u) {
+        // ITU-R BT.2020 non-constant luminance
+        y  =  0.262700f * rgb.r + 0.678000f * rgb.g + 0.059300f * rgb.b;
+        cb = -0.139630f * rgb.r - 0.360370f * rgb.g + 0.500000f * rgb.b;
+        cr =  0.500000f * rgb.r - 0.459786f * rgb.g - 0.040214f * rgb.b;
+    } else {
+        // ITU-R BT.709 / Display P3
+        y  =  0.212600f * rgb.r + 0.715200f * rgb.g + 0.072200f * rgb.b;
+        cb = -0.114572f * rgb.r - 0.385428f * rgb.g + 0.500000f * rgb.b;
+        cr =  0.500000f * rgb.r - 0.454153f * rgb.g - 0.045847f * rgb.b;
+    }
+
+    // 10-bit video range [64..940] / [64..960] shifted to upper 10 bits of 16-bit unorm (<< 6)
+    float y16  = clamp((64.0f + y * 876.0f), 64.0f, 940.0f) * (64.0f / 65535.0f);
+    float cb16 = clamp((512.0f + cb * 896.0f), 64.0f, 960.0f) * (64.0f / 65535.0f);
+    float cr16 = clamp((512.0f + cr * 896.0f), 64.0f, 960.0f) * (64.0f / 65535.0f);
+    return float3(y16, cb16, cr16);
+}
+
+kernel void renderToYCbCr10BitKernel(
+    texture2d<float, access::sample> lumaTex [[texture(0)]],
+    texture2d<float, access::sample> chromaTex [[texture(1)]],
+    texture3d<float, access::sample> lutTex [[texture(2)]],
+    texture2d<float, access::sample> prevTex [[texture(3)]],
+    texture2d<float, access::write> outLumaTex [[texture(4)]],
+    texture2d<float, access::write> outChromaTex [[texture(5)]],
+    constant PipelineUniforms& u [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint chromaW = outChromaTex.get_width();
+    uint chromaH = outChromaTex.get_height();
+    if (gid.x >= chromaW || gid.y >= chromaH) { return; }
+
+    uint outW = outLumaTex.get_width();
+    uint outH = outLumaTex.get_height();
+    float2 invOut = 1.0f / float2(float(outW), float(outH));
+
+    constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+
+    uint2 p00 = uint2(gid.x * 2,     gid.y * 2);
+    uint2 p10 = uint2(min(p00.x + 1, outW - 1), p00.y);
+    uint2 p01 = uint2(p00.x,                    min(p00.y + 1, outH - 1));
+    uint2 p11 = uint2(min(p00.x + 1, outW - 1), min(p00.y + 1, outH - 1));
+
+    float3 c00 = evaluateColorPipeline((float2(p00) + 0.5f) * invOut, lumaTex, chromaTex, lutTex, prevTex, u, linearSampler);
+    float3 c10 = evaluateColorPipeline((float2(p10) + 0.5f) * invOut, lumaTex, chromaTex, lutTex, prevTex, u, linearSampler);
+    float3 c01 = evaluateColorPipeline((float2(p01) + 0.5f) * invOut, lumaTex, chromaTex, lutTex, prevTex, u, linearSampler);
+    float3 c11 = evaluateColorPipeline((float2(p11) + 0.5f) * invOut, lumaTex, chromaTex, lutTex, prevTex, u, linearSampler);
+
+    float3 ycc00 = rgbToYCbCrNormalized(c00, u.useBT2020YCbCr);
+    float3 ycc10 = rgbToYCbCrNormalized(c10, u.useBT2020YCbCr);
+    float3 ycc01 = rgbToYCbCrNormalized(c01, u.useBT2020YCbCr);
+    float3 ycc11 = rgbToYCbCrNormalized(c11, u.useBT2020YCbCr);
+
+    outLumaTex.write(float4(ycc00.x, 0, 0, 1), p00);
+    if (p10.x != p00.x) outLumaTex.write(float4(ycc10.x, 0, 0, 1), p10);
+    if (p01.y != p00.y) outLumaTex.write(float4(ycc01.x, 0, 0, 1), p01);
+    if (p11.x != p00.x && p11.y != p00.y) outLumaTex.write(float4(ycc11.x, 0, 0, 1), p11);
+
+    float2 avgCbCr = 0.25f * (ycc00.yz + ycc10.yz + ycc01.yz + ycc11.yz);
+    outChromaTex.write(float4(avgCbCr.x, avgCbCr.y, 0, 1), gid);
 }

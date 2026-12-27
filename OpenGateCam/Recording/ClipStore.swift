@@ -24,7 +24,7 @@ enum VideoContainerOption: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-// MARK: - Clip Descriptor
+// MARK: - Clip Descriptor & Recorded Library Item
 
 struct ClipDescriptor: Sendable {
     let index: Int
@@ -35,6 +35,35 @@ struct ClipDescriptor: Sendable {
     var fileName: String {
         videoURL.lastPathComponent
     }
+}
+
+struct RecordedClipItem: Identifiable, Hashable, Sendable {
+    let id: String
+    let baseName: String
+    let videoURL: URL
+    let gcsvURL: URL?
+    let fileSizeBytes: Int64
+    let createdAt: Date
+
+    var hasGCSV: Bool { gcsvURL != nil }
+
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
+    }
+}
+
+struct StorageSummary: Equatable, Sendable {
+    let remainingDuration: TimeInterval
+    let usedFraction: Double
+    let usedPercentInt: Int
+    let freeGBText: String
+
+    static let placeholder = StorageSummary(
+        remainingDuration: 0,
+        usedFraction: 0.5,
+        usedPercentInt: 0,
+        freeGBText: "--"
+    )
 }
 
 // MARK: - ClipStore Error
@@ -50,7 +79,7 @@ enum ClipStoreError: LocalizedError {
     }
 }
 
-// MARK: - ClipStore (Documents/Clips/CLIP_XXXX + Photos Export)
+// MARK: - ClipStore (Documents/Clips/CLIP_XXXX + Sidecar Pairing + Media Management)
 
 final class ClipStore {
     let clipsDirectoryURL: URL
@@ -103,7 +132,6 @@ final class ClipStore {
 
         ensureClipsDirectoryExists()
 
-        // Guard against any externally added files in Documents/Clips/
         var candidate = nextClipIndex
         while true {
             let base = Self.formatClipBaseName(candidate)
@@ -133,26 +161,90 @@ final class ClipStore {
         }
     }
 
-    // MARK: - Storage Estimation (volumeAvailableCapacityForImportantUsageKey)
+    // MARK: - Media Library Browser Helpers
 
-    func availableStorageBytes() -> Int64? {
-        let values = try? clipsDirectoryURL.resourceValues(
-            forKeys: [.volumeAvailableCapacityForImportantUsageKey]
-        )
-        return values?.volumeAvailableCapacityForImportantUsage
+    func listRecordedClips() -> [RecordedClipItem] {
+        ensureClipsDirectoryExists()
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: clipsDirectoryURL,
+            includingPropertiesForKeys: [.fileSizeKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        let videoExts: Set<String> = ["mov", "mp4"]
+        var items: [RecordedClipItem] = []
+
+        for url in urls where videoExts.contains(url.pathExtension.lowercased()) {
+            let base = url.deletingPathExtension().lastPathComponent
+            let candidateGCSV = clipsDirectoryURL.appendingPathComponent("\(base).gcsv")
+            let gcsvURL = fm.fileExists(atPath: candidateGCSV.path) ? candidateGCSV : nil
+
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey])
+            let size = Int64(values?.fileSize ?? 0)
+            let date = values?.creationDate ?? Date.distantPast
+
+            items.append(
+                RecordedClipItem(
+                    id: url.lastPathComponent,
+                    baseName: base,
+                    videoURL: url,
+                    gcsvURL: gcsvURL,
+                    fileSizeBytes: size,
+                    createdAt: date
+                )
+            )
+        }
+
+        return items.sorted { $0.createdAt > $1.createdAt }
     }
 
-    func estimatedRemainingDuration(bitrateMbps: Double) -> TimeInterval? {
-        guard let available = availableStorageBytes(), bitrateMbps > 0 else { return nil }
-        // Reserve 250 MB headroom for OS stability
+    func deleteClip(_ item: RecordedClipItem) {
+        try? FileManager.default.removeItem(at: item.videoURL)
+        if let gcsv = item.gcsvURL {
+            try? FileManager.default.removeItem(at: gcsv)
+        }
+    }
+
+    // MARK: - Storage Summary (for Blackmagic Internal Storage Card)
+
+    func storageSummary(bitrateMbps: Double) -> StorageSummary {
+        let keys: Set<URLResourceKey> = [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeTotalCapacityKey
+        ]
+        guard let values = try? clipsDirectoryURL.resourceValues(forKeys: keys),
+              let available = values.volumeAvailableCapacityForImportantUsage else {
+            return .placeholder
+        }
+
+        let total = Int64(values.volumeTotalCapacity ?? 0)
+        let usedFraction: Double
+        if total > 0 {
+            usedFraction = min(max(Double(total - available) / Double(total), 0.0), 1.0)
+        } else {
+            usedFraction = 0.0
+        }
+
         let safetyReserve: Int64 = 250 * 1024 * 1024
         let usableBytes = max(0, available - safetyReserve)
-        let bytesPerSecond = (bitrateMbps * 1_000_000.0) / 8.0
-        guard bytesPerSecond > 0 else { return nil }
-        return Double(usableBytes) / bytesPerSecond
+        let bytesPerSecond = max(1.0, (bitrateMbps * 1_000_000.0) / 8.0)
+        let remainingSeconds = Double(usableBytes) / bytesPerSecond
+
+        let freeGB = Double(available) / 1_000_000_000.0
+        let freeGBText = freeGB >= 10 ? "\(Int(freeGB.rounded()))GB" : String(format: "%.1fGB", freeGB)
+
+        return StorageSummary(
+            remainingDuration: remainingSeconds,
+            usedFraction: usedFraction,
+            usedPercentInt: Int((usedFraction * 100.0).rounded()),
+            freeGBText: freeGBText
+        )
     }
 
-    // MARK: - Optional Photos Export
+    // MARK: - Photos Export
 
     func exportToPhotos(videoURL: URL) async -> Result<Void, Error> {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
