@@ -69,22 +69,35 @@ struct CameraHUDView: View {
 
     private var viewfinderPane: some View {
         ZStack {
-            // Live Zero-Copy Metal Preview
+            // Live Zero-Copy Metal Preview + Exact Video-Rect Tap-to-Focus & Double-Tap AF Reset
             GeometryReader { geo in
-                MetalPreviewView(
-                    pipeline: appState.metalPipeline,
-                    resolution: appState.viewfinderResolution
-                )
-                .contentShape(Rectangle())
-                .onTapGesture { location in
-                    if activePanel != nil {
-                        withAnimation(.easeOut(duration: 0.16)) { activePanel = nil }
-                    } else if geo.size.width > 0, geo.size.height > 0 {
-                        let pt = CGPoint(
-                            x: min(max(location.x / geo.size.width, 0.0), 1.0),
-                            y: min(max(location.y / geo.size.height, 0.0), 1.0)
-                        )
-                        appState.cameraEngine.setPointOfInterest(pt)
+                let videoRect = Self.fittedVideoRect(in: geo.size, videoAspect: sourceAspectRatio)
+
+                ZStack {
+                    MetalPreviewView(
+                        pipeline: appState.metalPipeline,
+                        resolution: appState.viewfinderResolution
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        appState.clearSubjectTracking()
+                    }
+                    .onTapGesture(count: 1) { location in
+                        if activePanel != nil {
+                            withAnimation(.easeOut(duration: 0.16)) { activePanel = nil }
+                        } else if videoRect.width > 1, videoRect.height > 1, videoRect.contains(location) {
+                            let uv = CGPoint(
+                                x: (location.x - videoRect.minX) / videoRect.width,
+                                y: (location.y - videoRect.minY) / videoRect.height
+                            )
+                            appState.handleTapToFocus(atPreviewNormalizedPoint: uv)
+                        }
+                    }
+
+                    // Animated Tap-to-Focus & Subject Tracking Reticle
+                    if let track = appState.subjectTrackingState {
+                        subjectTrackingReticle(state: track, in: videoRect)
+                            .allowsHitTesting(false)
                     }
                 }
             }
@@ -127,6 +140,24 @@ struct CameraHUDView: View {
                         secondaryStatusStrip
                             .padding(.horizontal, 8)
                             .padding(.top, 3)
+
+                        // 2-Second Floating WB Pop-up Pill
+                        if let wbPopup = appState.wbPopupMessage {
+                            HStack {
+                                Spacer()
+                                Text(wbPopup)
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(Color.black.opacity(0.78))
+                                    .clipShape(Capsule())
+                                    .overlay(Capsule().stroke(bmBlue.opacity(0.75), lineWidth: 1))
+                                Spacer()
+                            }
+                            .padding(.top, 10)
+                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                        }
 
                         Spacer()
 
@@ -422,6 +453,25 @@ struct CameraHUDView: View {
                 .buttonStyle(.plain)
             }
 
+            if appState.subjectTrackingState != nil {
+                Button {
+                    appState.clearSubjectTracking()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "scope")
+                            .font(.system(size: 8.5, weight: .bold))
+                        Text("TRACK ×")
+                            .font(.system(size: 8, weight: .heavy, design: .monospaced))
+                    }
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.yellow)
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
+                .buttonStyle(.plain)
+            }
+
             if appState.isSlowShutterCurrentlyActive {
                 Text("SLOW \(appState.manualParams.slowShutterBackend.shortLabel)")
                     .font(.system(size: 8, weight: .bold, design: .monospaced))
@@ -498,12 +548,31 @@ struct CameraHUDView: View {
         )
     }
 
-    // MARK: Panel 1 — Dual-Column Digital Zoom (Left) + Real Physical Lenses (Right) [Screenshot 2]
+    // MARK: Panel 1 — Dual-Column Digital Zoom (Bezier + Toggleable Manual Slider) + Real Physical Lenses
 
     private var dualLensAndZoomRightPanel: some View {
         HStack(alignment: .center, spacing: 10) {
-            // LEFT COLUMN: Digital Zoom (85mm / 50mm / 35mm / 1x + Vertical Drag Bar)
-            VStack(spacing: 6) {
+            // OPTIONAL LEFTMOST COLUMN: Manual Zoom Slider (toggled ON/OFF inside Lens menu!)
+            if appState.showZoomSliderInLensPanel {
+                VerticalBlackmagicDial(
+                    value: Binding(
+                        get: { appState.targetFocalLengthMM },
+                        set: { appState.setFocalLengthMM($0) }
+                    ),
+                    range: appState.selectedLens.nativeFocalLengthMM...(appState.selectedLens.nativeFocalLengthMM * 4.0),
+                    displayText: appState.effectiveFocalLengthLabel,
+                    accentColor: .orange,
+                    showHeaderValue: true
+                )
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+
+                Divider()
+                    .frame(maxHeight: 210)
+                    .background(Color.white.opacity(0.16))
+            }
+
+            // MIDDLE COLUMN: Smooth Bezier Digital Zoom Presets (85mm / 50mm / 35mm / 1x) + +/- + Slider Toggle
+            VStack(spacing: 5) {
                 ForEach([FocalLengthPreset.mm85, .mm50, .mm35]) { preset in
                     let enabled = preset.focalMM >= appState.selectedLens.nativeFocalLengthMM - 0.5
                     let selected = appState.isDigitalZoomActive && abs(appState.targetFocalLengthMM - preset.focalMM) <= 2.0
@@ -513,7 +582,7 @@ struct CameraHUDView: View {
                         Text(preset.label)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(selected ? .white : .white.opacity(enabled ? 0.92 : 0.3))
-                            .frame(width: 48, height: 34)
+                            .frame(width: 48, height: 32)
                             .background(selected ? bmBlue : Color.clear)
                             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
@@ -521,56 +590,71 @@ struct CameraHUDView: View {
                     .disabled(!enabled)
                 }
 
-                // Native 1x Digital Zoom Reset Button (Bright Blue Rounded Box like Blackmagic SS!)
+                // Native 1x Smooth Bezier Reset Button
                 Button {
                     appState.resetDigitalZoomToNative()
                 } label: {
                     Text("1×")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundColor(.white)
-                        .frame(width: 48, height: 38)
+                        .frame(width: 48, height: 36)
                         .background(!appState.isDigitalZoomActive ? bmBlue : Color.white.opacity(0.14))
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
 
-                // Fine Digital Zoom Readout + Mini Stepper
+                // Fine +/- Step Buttons
                 HStack(spacing: 4) {
                     Button {
-                        appState.setFocalLengthMM(appState.targetFocalLengthMM - 2.0)
+                        appState.stepFocalLengthMM(by: -2.0)
                     } label: {
                         Image(systemName: "minus")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundColor(.white)
-                            .frame(width: 21, height: 22)
+                            .frame(width: 22, height: 20)
                             .background(Color.white.opacity(0.14))
                             .clipShape(RoundedRectangle(cornerRadius: 4))
                     }
                     .buttonStyle(.plain)
 
                     Button {
-                        appState.setFocalLengthMM(appState.targetFocalLengthMM + 2.0)
+                        appState.stepFocalLengthMM(by: 2.0)
                     } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundColor(.white)
-                            .frame(width: 21, height: 22)
+                            .frame(width: 22, height: 20)
                             .background(Color.white.opacity(0.14))
                             .clipShape(RoundedRectangle(cornerRadius: 4))
                     }
                     .buttonStyle(.plain)
                 }
 
-                Text(appState.effectiveFocalLengthLabel)
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(appState.isDigitalZoomActive ? .orange : .white.opacity(0.65))
+                // Toggle Manual Zoom Slider ON / OFF right inside Lens Menu!
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        appState.showZoomSliderInLensPanel.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "slider.vertical.3")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text(appState.showZoomSliderInLensPanel ? "ON" : "SLD")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    }
+                    .foregroundColor(appState.showZoomSliderInLensPanel ? .black : .white.opacity(0.85))
+                    .frame(width: 48, height: 22)
+                    .background(appState.showZoomSliderInLensPanel ? Color.orange : Color.white.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
             }
 
             Divider()
                 .frame(maxHeight: 210)
                 .background(Color.white.opacity(0.16))
 
-            // RIGHT COLUMN: Real Physical Lenses (52mm, 26mm, 13mm, Front) [Exact Screenshot 2 Order!]
+            // RIGHT COLUMN: Real Physical Lenses (52mm, 26mm, 13mm, Front)
             VStack(spacing: 8) {
                 let orderedLenses: [CameraLens] = [.telephoto, .wide, .ultraWide, .front]
                 ForEach(orderedLenses.filter { appState.availableLenses.contains($0) }) { lens in
@@ -734,36 +818,41 @@ struct CameraHUDView: View {
         }
     }
 
-    // MARK: Panel 4 — White Balance (Vertical Dial + Named Presets: Shade, Cloudy, Day, Fluor, Tungsten)
+    // MARK: Panel 4 — Clean Icon-Only White Balance Menu (Shows 2-Second Pop-up on Selection)
 
     private var wbRightPanel: some View {
         let currentK = appState.manualParams.isWBManual ? appState.manualParams.wbKelvin : appState.liveWBKelvin
         let wbPresets: [(name: String, icon: String, kelvin: Float)] = [
-            ("Shade",  "cloud.fill",       7500),
-            ("Cloudy", "cloud.sun.fill",   6500),
-            ("Day",    "sun.max.fill",     5600),
-            ("Fluor",  "lightbulb.fill",   4300),
-            ("Tung",   "lamp.desk.fill",   3200),
-            ("Warm",   "flame.fill",       2500)
+            ("Shade",       "cloud.fill",       7500),
+            ("Cloudy",      "cloud.sun.fill",   6500),
+            ("Daylight",    "sun.max.fill",     5600),
+            ("Fluorescent", "lightbulb.fill",   4300),
+            ("Tungsten",    "lamp.desk.fill",   3200),
+            ("Warm",        "flame.fill",       2500)
         ]
 
         return VStack(spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
+                // Clean vertical Kelvin dial (no text/numbers inside panel; triggers 2s popup on drag)
                 VerticalBlackmagicDial(
                     value: Binding(
                         get: { Double(currentK) },
                         set: { val in
+                            let snapped = Float((val / 50.0).rounded() * 50.0)
                             appState.updateWhiteBalance { p in
                                 p.isWBManual = true
-                                p.wbKelvin = Float((val / 50.0).rounded() * 50.0)
+                                p.wbKelvin = snapped
                             }
+                            appState.showWBPopup("WB • \(Int(snapped))K")
                         }
                     ),
                     range: 2000...10000,
-                    displayText: "\(Int(currentK.rounded()))K",
-                    accentColor: bmBlue
+                    displayText: "",
+                    accentColor: bmBlue,
+                    showHeaderValue: false
                 )
 
+                // Pure Icon-Only WB Preset Column (no text or Kelvin numbers inside buttons!)
                 VStack(spacing: 5) {
                     ForEach(wbPresets, id: \.name) { preset in
                         let isSel = appState.manualParams.isWBManual && abs(currentK - preset.kelvin) < 180
@@ -772,41 +861,47 @@ struct CameraHUDView: View {
                                 p.isWBManual = true
                                 p.wbKelvin = preset.kelvin
                             }
+                            appState.showWBPopup("\(preset.name) • \(Int(preset.kelvin))K")
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: preset.icon)
-                                    .font(.system(size: 9.5))
-                                    .frame(width: 12)
-                                Text(preset.name)
-                                    .font(.system(size: 10.5, weight: isSel ? .bold : .semibold))
-                                Spacer(minLength: 2)
-                                Text("\(Int(preset.kelvin))")
-                                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                                    .foregroundColor(isSel ? .white.opacity(0.9) : .white.opacity(0.55))
-                            }
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 6)
-                            .frame(width: 88, height: 24)
-                            .background(isSel ? bmBlue : Color.white.opacity(0.08))
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                            Image(systemName: preset.icon)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 36, height: 26)
+                                .background(isSel ? bmBlue : Color.white.opacity(0.10))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
 
+            // Compact Icon-Only AWB + Rec-Lock Row
             HStack(spacing: 6) {
-                panelChip(
-                    title: appState.manualParams.isWBManual ? "MANUAL" : "AWB",
-                    isSelected: !appState.manualParams.isWBManual,
-                    activeColor: bmBlue
-                ) { appState.toggleWBManual() }
+                Button {
+                    appState.toggleWBManual()
+                    appState.showWBPopup(appState.manualParams.isWBManual ? "Manual WB • \(Int(appState.manualParams.wbKelvin))K" : "Auto WB")
+                } label: {
+                    Text("A")
+                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.white)
+                        .frame(width: 36, height: 24)
+                        .background(!appState.manualParams.isWBManual ? bmBlue : Color.white.opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
 
-                panelChip(
-                    title: appState.awbAutoLockOnRecord ? "REC LOCK" : "NO LOCK",
-                    isSelected: appState.awbAutoLockOnRecord,
-                    activeColor: .orange
-                ) { appState.awbAutoLockOnRecord.toggle() }
+                Button {
+                    appState.awbAutoLockOnRecord.toggle()
+                    appState.showWBPopup(appState.awbAutoLockOnRecord ? "AWB Lock on Rec: ON" : "AWB Lock on Rec: OFF")
+                } label: {
+                    Image(systemName: appState.awbAutoLockOnRecord ? "lock.fill" : "lock.open")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 36, height: 24)
+                        .background(appState.awbAutoLockOnRecord ? Color.orange : Color.white.opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -1327,8 +1422,89 @@ struct CameraHUDView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16))
     }
 
+    private func subjectTrackingReticle(state: SubjectTrackingState, in videoRect: CGRect) -> some View {
+        let zoom = CGFloat(max(1.0, appState.currentDigitalZoomFactor))
+        let mirror = appState.selectedLens.isFront && appState.mirrorFrontPreview
+
+        // Map full-frame Vision normalized box into current zoomed & optionally mirrored preview coordinates
+        let rawCenterX = mirror ? (1.0 - state.centerPoint.x) : state.centerPoint.x
+        let rawCenterY = state.centerPoint.y
+
+        let viewU = (rawCenterX - 0.5) * zoom + 0.5
+        let viewV = (rawCenterY - 0.5) * zoom + 0.5
+        let boxW = max(46, min(140, state.normalizedRect.width * videoRect.width * zoom))
+        let boxH = max(46, min(140, state.normalizedRect.height * videoRect.height * zoom))
+
+        let posX = videoRect.minX + viewU * videoRect.width
+        let posY = videoRect.minY + viewV * videoRect.height
+        let isVisible = viewU >= -0.05 && viewU <= 1.05 && viewV >= -0.05 && viewV <= 1.05
+
+        return Group {
+            if isVisible {
+                ZStack {
+                    // Clean yellow/amber cinema tracking corner brackets
+                    TrackingCornerBrackets()
+                        .stroke(Color.yellow, lineWidth: 2.0)
+                        .frame(width: boxW, height: boxH)
+
+                    Circle()
+                        .fill(Color.yellow)
+                        .frame(width: 4, height: 4)
+                }
+                .position(x: posX, y: posY)
+                .animation(.linear(duration: 0.065), value: posX)
+                .animation(.linear(duration: 0.065), value: posY)
+            }
+        }
+    }
+
+    private static func fittedVideoRect(in container: CGSize, videoAspect: CGFloat) -> CGRect {
+        guard container.width > 0, container.height > 0, videoAspect > 0 else { return .zero }
+        let containerAspect = container.width / container.height
+        if containerAspect > videoAspect {
+            let h = container.height
+            let w = h * videoAspect
+            return CGRect(x: (container.width - w) * 0.5, y: 0, width: w, height: h)
+        } else {
+            let w = container.width
+            let h = w / videoAspect
+            return CGRect(x: 0, y: (container.height - h) * 0.5, width: w, height: h)
+        }
+    }
+
     private func formatFPSCompact(_ fps: Double) -> String {
         abs(fps.rounded() - fps) < 0.05 ? "\(Int(fps.rounded()))" : String(format: "%.2f", fps)
+    }
+}
+
+// MARK: - Cinema Corner Brackets Shape for Subject Tracking
+
+private struct TrackingCornerBrackets: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let len = min(rect.width, rect.height) * 0.26
+
+        // Top-Left
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY + len))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.minX + len, y: rect.minY))
+
+        // Top-Right
+        path.move(to: CGPoint(x: rect.maxX - len, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + len))
+
+        // Bottom-Right
+        path.move(to: CGPoint(x: rect.maxX, y: rect.maxY - len))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.maxX - len, y: rect.maxY))
+
+        // Bottom-Left
+        path.move(to: CGPoint(x: rect.minX + len, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - len))
+
+        return path
     }
 }
 
@@ -1339,6 +1515,7 @@ private struct VerticalBlackmagicDial: View {
     let range: ClosedRange<Double>
     let displayText: String
     let accentColor: Color
+    var showHeaderValue: Bool = true
 
     @State private var dragStartValue: Double?
 
@@ -1346,10 +1523,12 @@ private struct VerticalBlackmagicDial: View {
         let normalized = (value - range.lowerBound) / max(range.upperBound - range.lowerBound, 1e-5)
 
         VStack(spacing: 4) {
-            Text(displayText)
-                .font(.system(size: 13.5, weight: .bold, design: .monospaced))
-                .foregroundColor(.white)
-                .lineLimit(1)
+            if showHeaderValue && !displayText.isEmpty {
+                Text(displayText)
+                    .font(.system(size: 13.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+            }
 
             GeometryReader { geo in
                 let h = geo.size.height

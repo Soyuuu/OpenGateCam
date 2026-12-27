@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import CoreMedia
 import Foundation
+import QuartzCore
 import simd
 import SwiftUI
 import UIKit
@@ -148,6 +149,7 @@ final class AppState: ObservableObject {
 
     // Core Subsystems
     let cameraEngine = CameraEngine()
+    let subjectTracker = SubjectTracker()
     let gyroEISController = GyroEISController()
     lazy var gcsvLogger = GCSVLogger(eisController: gyroEISController)
     let metalPipeline = MetalPipeline()
@@ -159,6 +161,7 @@ final class AppState: ObservableObject {
     @Published var availableLenses: [CameraLens] = CameraLens.allCases
     @Published var selectedLens: CameraLens = .wide
     @Published var targetFocalLengthMM: Double = 26.0
+    @Published var showZoomSliderInLensPanel: Bool = false
     @Published var mirrorFrontPreview: Bool = true
     @Published var captureMode: CaptureMode = .openGate3K
     @Published var useAlternateOpenGateSize: Bool = false
@@ -249,8 +252,10 @@ final class AppState: ObservableObject {
     @Published var batteryLevel: Float = 1.0
     @Published var thermalLevel: ThermalStatusLevel = .nominal
 
-    // MARK: - Permissions & Banners
+    // MARK: - Permissions, Subject Tracking & Banners
     @Published var permissionState: CameraPermissionState = .notDetermined
+    @Published var subjectTrackingState: SubjectTrackingState?
+    @Published var wbPopupMessage: String?
     @Published var statusBanner: String?
     @Published var warningBanner: String?
     @Published var errorBanner: String?
@@ -258,10 +263,20 @@ final class AppState: ObservableObject {
     private let zoomLock = NSLock()
     private var atomicDigitalZoomFactor: Float = 1.0
 
+    // Cubic-Bezier Smooth Digital Zoom Animator State
+    private var zoomDisplayLink: CADisplayLink?
+    private var zoomDisplayLinkProxy: ZoomDisplayLinkProxy?
+    private var zoomAnimStartTime: CFTimeInterval = 0
+    private var zoomAnimDuration: CFTimeInterval = 0.34
+    private var zoomAnimFromMM: Double = 26.0
+    private var zoomAnimToMM: Double = 26.0
+    private var lastTrackingFocusUpdateTime: CFTimeInterval = 0
+
     private var recordingStartDate: Date?
     private var recordingTimer: Timer?
     private var bannerDismissTask: Task<Void, Never>?
     private var warningDismissTask: Task<Void, Never>?
+    private var wbPopupDismissTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
     private var hasBootstrapped = false
     private var isRestoringSettings = false
@@ -456,6 +471,7 @@ final class AppState: ObservableObject {
         let eis = self.gyroEISController
         let gcsv = self.gcsvLogger
         let audio = self.audioManager
+        let tracker = self.subjectTracker
 
         eis.onNewMotionSample = { sample in
             gcsv.appendMotionSample(sample)
@@ -465,11 +481,32 @@ final class AppState: ObservableObject {
             gcsv.markFirstVideoFrame(ptsSeconds: ptsSeconds)
         }
 
+        tracker.onTrackingUpdate = { [weak self] state in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.subjectTrackingState = state
+                guard let tracked = state else {
+                    self.cameraEngine.resetFocusAndExposureToCenter()
+                    return
+                }
+                let now = CACurrentMediaTime()
+                if now - self.lastTrackingFocusUpdateTime >= 0.20 {
+                    self.lastTrackingFocusUpdateTime = now
+                    self.cameraEngine.setPointOfInterest(tracked.centerPoint, isContinuousTracking: true)
+                }
+            }
+        }
+
         cameraEngine.onVideoSampleBuffer = { [weak self] sampleBuffer, hostPTSSeconds, fov, intrinsics, isFront in
             guard let self, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
             let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+
+            // Lightweight Vision subject tracking (~15 Hz cap, non-blocking)
+            if tracker.isActive {
+                tracker.processPixelBuffer(pixelBuffer)
+            }
 
             let (homography, eisScale) = eis.homographyForFrame(
                 ptsSeconds: hostPTSSeconds,
@@ -739,6 +776,8 @@ final class AppState: ObservableObject {
 
     func selectLens(_ lens: CameraLens) {
         guard !isRecording, availableLenses.contains(lens) else { return }
+        stopSmoothZoomAnimation()
+        subjectTracker.stopTracking()
         if lens == selectedLens {
             resetDigitalZoomToNative()
             return
@@ -762,6 +801,8 @@ final class AppState: ObservableObject {
         }
     }
 
+    // MARK: - Smooth Cubic-Bezier Logarithmic Digital Zoom + Manual Slider
+
     func selectDigitalZoomPreset(_ preset: FocalLengthPreset) {
         let minMM = selectedLens.nativeFocalLengthMM
         let maxMM = minMM * 4.0
@@ -769,18 +810,147 @@ final class AppState: ObservableObject {
             showTemporaryWarning("Lensa aktif \(selectedLens.focalLengthLabel) sudah lebih zoom dari \(preset.label).")
             return
         }
-        setFocalLengthMM(min(maxMM, max(minMM, preset.focalMM)))
+        let target = min(maxMM, max(minMM, preset.focalMM))
+        animateFocalLengthMM(to: target)
     }
 
     func resetDigitalZoomToNative() {
-        setFocalLengthMM(selectedLens.nativeFocalLengthMM)
+        animateFocalLengthMM(to: selectedLens.nativeFocalLengthMM)
     }
 
+    /// Direct manual zoom update (used by the vertical Zoom Slider — cancels any running Bezier animation).
     func setFocalLengthMM(_ mm: Double) {
+        stopSmoothZoomAnimation()
+        applyImmediateFocalLengthMM(mm)
+    }
+
+    func stepFocalLengthMM(by deltaMM: Double) {
+        animateFocalLengthMM(to: targetFocalLengthMM + deltaMM, duration: 0.18)
+    }
+
+    private func applyImmediateFocalLengthMM(_ mm: Double) {
         let minMM = selectedLens.nativeFocalLengthMM
         let maxMM = minMM * 4.0
         targetFocalLengthMM = min(max(mm, minMM), maxMM)
         syncDigitalZoomFactor()
+    }
+
+    private func animateFocalLengthMM(to destinationMM: Double, duration: CFTimeInterval = 0.34) {
+        let minMM = selectedLens.nativeFocalLengthMM
+        let maxMM = minMM * 4.0
+        let clampedTarget = min(max(destinationMM, minMM), maxMM)
+
+        guard abs(clampedTarget - targetFocalLengthMM) > 0.05 else {
+            applyImmediateFocalLengthMM(clampedTarget)
+            return
+        }
+
+        stopSmoothZoomAnimation()
+        zoomAnimFromMM = max(minMM, targetFocalLengthMM)
+        zoomAnimToMM = clampedTarget
+        zoomAnimDuration = max(0.08, duration)
+        zoomAnimStartTime = CACurrentMediaTime()
+
+        let proxy = ZoomDisplayLinkProxy { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleSmoothZoomTick()
+            }
+        }
+        zoomDisplayLinkProxy = proxy
+        let link = CADisplayLink(target: proxy, selector: #selector(ZoomDisplayLinkProxy.onDisplayLinkTick))
+        link.add(to: .main, forMode: .common)
+        zoomDisplayLink = link
+    }
+
+    private func stopSmoothZoomAnimation() {
+        zoomDisplayLink?.invalidate()
+        zoomDisplayLink = nil
+        zoomDisplayLinkProxy = nil
+    }
+
+    private func handleSmoothZoomTick() {
+        let elapsed = CACurrentMediaTime() - zoomAnimStartTime
+        let t = min(max(elapsed / zoomAnimDuration, 0.0), 1.0)
+        // iOS-style Cubic-Bezier (0.25, 0.1, 0.25, 1.0) + logarithmic focal-length interpolation
+        let eased = Self.solveCubicBezier(t: t, p1x: 0.25, p1y: 0.1, p2x: 0.25, p2y: 1.0)
+        let logFrom = log(max(1.0, zoomAnimFromMM))
+        let logTo = log(max(1.0, zoomAnimToMM))
+        let currentMM = exp(logFrom + (logTo - logFrom) * eased)
+
+        applyImmediateFocalLengthMM(currentMM)
+
+        if t >= 1.0 {
+            applyImmediateFocalLengthMM(zoomAnimToMM)
+            stopSmoothZoomAnimation()
+        }
+    }
+
+    private static func solveCubicBezier(t: Double, p1x: Double, p1y: Double, p2x: Double, p2y: Double) -> Double {
+        if t <= 0.0 { return 0.0 }
+        if t >= 1.0 { return 1.0 }
+        let cx = 3.0 * p1x
+        let bx = 3.0 * (p2x - p1x) - cx
+        let ax = 1.0 - cx - bx
+        let cy = 3.0 * p1y
+        let by = 3.0 * (p2y - p1y) - cy
+        let ay = 1.0 - cy - by
+
+        var u = t
+        for _ in 0..<5 {
+            let x = ((ax * u + bx) * u + cx) * u - t
+            let dx = (3.0 * ax * u + 2.0 * bx) * u + cx
+            if abs(dx) < 1e-6 { break }
+            u = min(max(u - x / dx, 0.0), 1.0)
+        }
+        return ((ay * u + by) * u + cy) * u
+    }
+
+    // MARK: - Tap-to-Focus & Subject Tracking
+
+    /// Handles a tap inside the fitted video preview (`previewUV` in `[0..1]`, top-left origin).
+    /// Maps through front-camera preview mirroring & digital zoom so Vision tracks the exact tapped subject.
+    func handleTapToFocus(atPreviewNormalizedPoint previewUV: CGPoint) {
+        var u = previewUV.x
+        let v = previewUV.y
+
+        // Undo horizontal mirror if front-camera preview is mirrored
+        if selectedLens.isFront && mirrorFrontPreview {
+            u = 1.0 - u
+        }
+
+        // Map cropped zoomed preview UV back to full sensor frame UV
+        let zoom = max(1.0, currentDigitalZoomFactor)
+        let frameU = (u - 0.5) / zoom + 0.5
+        let frameV = (v - 0.5) / zoom + 0.5
+        let framePoint = CGPoint(
+            x: min(max(frameU, 0.02), 0.98),
+            y: min(max(frameV, 0.02), 0.98)
+        )
+
+        // If user was in Manual Focus, switch back to AF so tap-to-focus can move the focus motor
+        if manualParams.isFocusManual && deviceBounds.supportsManualFocus {
+            manualParams.isFocusManual = false
+        }
+
+        lastTrackingFocusUpdateTime = CACurrentMediaTime()
+        cameraEngine.setPointOfInterest(framePoint, isContinuousTracking: false)
+        subjectTracker.startTracking(atNormalizedPoint: framePoint)
+    }
+
+    func clearSubjectTracking() {
+        subjectTracker.stopTracking()
+        cameraEngine.resetFocusAndExposureToCenter()
+    }
+
+    /// Shows a clean 2-second floating WB pop-up when tapping WB icon presets or dragging Kelvin.
+    func showWBPopup(_ text: String) {
+        wbPopupMessage = text
+        wbPopupDismissTask?.cancel()
+        wbPopupDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.wbPopupMessage = nil
+        }
     }
 
     private func syncDigitalZoomFactor() {
@@ -1328,5 +1498,19 @@ final class AppState: ObservableObject {
         let minutes = (total % 3600) / 60
         let seconds = total % 60
         return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+    }
+}
+
+// MARK: - NSObject Proxy for CADisplayLink (Zero Retain Cycle)
+
+private final class ZoomDisplayLinkProxy: NSObject {
+    private let onTick: () -> Void
+
+    init(onTick: @escaping () -> Void) {
+        self.onTick = onTick
+    }
+
+    @objc func onDisplayLinkTick() {
+        onTick()
     }
 }

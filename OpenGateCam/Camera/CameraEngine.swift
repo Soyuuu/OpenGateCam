@@ -289,20 +289,60 @@ final class CameraEngine: NSObject {
         }
     }
 
-    func setPointOfInterest(_ normalizedPoint: CGPoint) {
+    /// Tap-to-focus / subject-tracking point of interest in upright video normalized coords (`0..1`, top-left origin).
+    /// Automatically converts to sensor-space coordinates for Landscape Right (`0°`) & Landscape Left (`180°`).
+    func setPointOfInterest(_ uprightNormalizedPoint: CGPoint, isContinuousTracking: Bool = false) {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.currentVideoDevice else { return }
+            let angle = Self.rotationAngle(for: self.currentInterfaceOrientation, isFront: self.currentLensIsFront)
+            let sensorPoint: CGPoint
+            if abs(angle - 180.0) < 1.0 {
+                sensorPoint = CGPoint(x: 1.0 - uprightNormalizedPoint.x, y: 1.0 - uprightNormalizedPoint.y)
+            } else {
+                sensorPoint = uprightNormalizedPoint
+            }
+            let clamped = CGPoint(
+                x: min(max(sensorPoint.x, 0.0), 1.0),
+                y: min(max(sensorPoint.y, 0.0), 1.0)
+            )
+
             do {
                 try device.lockForConfiguration()
                 defer { device.unlockForConfiguration() }
                 if device.isFocusPointOfInterestSupported && !self.currentManualParams.isFocusManual {
-                    device.focusPointOfInterest = normalizedPoint
-                    if device.isFocusModeSupported(.autoFocus) {
-                        device.focusMode = .autoFocus
+                    device.focusPointOfInterest = clamped
+                    let mode: AVCaptureDevice.FocusMode = isContinuousTracking ? .continuousAutoFocus : .autoFocus
+                    if device.isFocusModeSupported(mode) {
+                        device.focusMode = mode
+                    } else if device.isFocusModeSupported(.continuousAutoFocus) {
+                        device.focusMode = .continuousAutoFocus
                     }
                 }
                 if device.isExposurePointOfInterestSupported && !self.currentManualParams.isExposureManual {
-                    device.exposurePointOfInterest = normalizedPoint
+                    device.exposurePointOfInterest = clamped
+                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    func resetFocusAndExposureToCenter() {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentVideoDevice else { return }
+            let center = CGPoint(x: 0.5, y: 0.5)
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                if device.isFocusPointOfInterestSupported && !self.currentManualParams.isFocusManual {
+                    device.focusPointOfInterest = center
+                    if device.isFocusModeSupported(.continuousAutoFocus) {
+                        device.focusMode = .continuousAutoFocus
+                    }
+                }
+                if device.isExposurePointOfInterestSupported && !self.currentManualParams.isExposureManual {
+                    device.exposurePointOfInterest = center
                     if device.isExposureModeSupported(.continuousAutoExposure) {
                         device.exposureMode = .continuousAutoExposure
                     }
