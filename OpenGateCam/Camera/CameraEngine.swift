@@ -86,7 +86,7 @@ final class CameraEngine: NSObject {
     private var frameCounterWindowStart: CFTimeInterval = 0
     private var framesInWindow: Int = 0
 
-    var onVideoSampleBuffer: ((CMSampleBuffer, Float, simd_float3x3?, Bool) -> Void)?
+    var onVideoSampleBuffer: ((CMSampleBuffer, Double, Float, simd_float3x3?, Bool) -> Void)?
     var onAudioSampleBuffer: ((CMSampleBuffer) -> Void)?
     var onDroppedFrame: (() -> Void)?
     var onTelemetryUpdate: ((CameraTelemetry) -> Void)?
@@ -588,8 +588,16 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
     ) {
         if output === videoDataOutput {
             autoreleasepool {
+                let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                let hostPTSSeconds: Double
+                if let syncClock = session.synchronizationClock {
+                    let converted = CMSyncConvertTime(rawPTS, from: syncClock, to: CMClockGetHostTimeClock())
+                    hostPTSSeconds = CMTimeGetSeconds(converted)
+                } else {
+                    hostPTSSeconds = CMTimeGetSeconds(rawPTS)
+                }
                 let intrinsics = Self.extractIntrinsicMatrix(from: sampleBuffer)
-                onVideoSampleBuffer?(sampleBuffer, activeHorizontalFOV, intrinsics, currentLensIsFront)
+                onVideoSampleBuffer?(sampleBuffer, hostPTSSeconds, activeHorizontalFOV, intrinsics, currentLensIsFront)
                 emitThrottledTelemetryIfNeeded()
             }
         } else if output === audioDataOutput {

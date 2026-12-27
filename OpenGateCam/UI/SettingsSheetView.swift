@@ -340,8 +340,8 @@ struct SettingsSheetView: View {
                     get: { appState.lensCalibration.orientation },
                     set: { o in appState.updateLensCalibration { $0.orientation = o } }
                 )) {
-                    Text("YxZ (Default iPhone)").tag("YxZ")
-                    Text("yXZ").tag("yXZ")
+                    Text("yXZ (Default iPhone)").tag("yXZ")
+                    Text("YxZ").tag("YxZ")
                     Text("YXz").tag("YXz")
                     Text("yxZ").tag("yxZ")
                     Text("XYZ").tag("XYZ")

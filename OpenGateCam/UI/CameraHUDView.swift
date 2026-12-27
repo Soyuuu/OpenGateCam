@@ -1,15 +1,15 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Interactive Floating HUD Drawer Identifiers
+// MARK: - Right-Side Blackmagic Parameter Panels
 
-private enum ActiveHUDTray: Equatable {
-    case lensReal
-    case digitalZoom
+private enum ActiveRightPanel: Equatable {
+    case lensAndZoom   // Dual-column: Digital Zoom (left) + Physical Lenses (right)
     case fps
     case shutter
     case iso
-    case wbTint
+    case wb
+    case tint
     case format
     case focus
     case exposureEV
@@ -17,14 +17,16 @@ private enum ActiveHUDTray: Equatable {
     case audioQuick
 }
 
-// MARK: - Blackmagic Camera-Inspired Landscape HUD (Zero Truncation on 5.8" iPhone 11 Pro)
+// MARK: - Blackmagic Camera-Style Landscape HUD (Right-Docked Parameter Panels)
 
 struct CameraHUDView: View {
     @ObservedObject var appState: AppState
 
-    @State private var activeTray: ActiveHUDTray?
+    @State private var activePanel: ActiveRightPanel?
     @State private var presentedSettingsTab: SettingsTab?
     @State private var showMediaBrowser = false
+
+    private let bmBlue = Color(red: 0.23, green: 0.62, blue: 1.0)
 
     private let unifiedShutterDenominators: [Int] = [
         4, 6, 8, 12, 15, 24, 25, 30, 48, 50, 60, 100, 120, 250, 500, 1000, 2000, 4000, 8000
@@ -67,6 +69,7 @@ struct CameraHUDView: View {
 
     private var viewfinderPane: some View {
         ZStack {
+            // Live Zero-Copy Metal Preview
             GeometryReader { geo in
                 MetalPreviewView(
                     pipeline: appState.metalPipeline,
@@ -74,8 +77,8 @@ struct CameraHUDView: View {
                 )
                 .contentShape(Rectangle())
                 .onTapGesture { location in
-                    if activeTray != nil {
-                        withAnimation(.easeOut(duration: 0.16)) { activeTray = nil }
+                    if activePanel != nil {
+                        withAnimation(.easeOut(duration: 0.16)) { activePanel = nil }
                     } else if geo.size.width > 0, geo.size.height > 0 {
                         let pt = CGPoint(
                             x: min(max(location.x / geo.size.width, 0.0), 1.0),
@@ -86,11 +89,13 @@ struct CameraHUDView: View {
                 }
             }
 
+            // Viewport Frame Guides
             FrameGuidesOverlayView(
                 guide: appState.frameGuide,
                 sourceAspectRatio: sourceAspectRatio
             )
 
+            // Top & Bottom Subtle Vignettes
             VStack(spacing: 0) {
                 LinearGradient(
                     colors: [Color.black.opacity(0.78), Color.black.opacity(0.0)],
@@ -110,72 +115,80 @@ struct CameraHUDView: View {
             }
             .allowsHitTesting(false)
 
+            // Main HUD Frame + Right-Docked Blackmagic Control Overlay
             VStack(spacing: 0) {
                 topBlackmagicBar
                     .padding(.horizontal, 8)
-                    .padding(.top, 6)
+                    .padding(.top, 5)
 
-                secondaryStatusStrip
-                    .padding(.horizontal, 8)
-                    .padding(.top, 4)
+                // Middle Zone: Left/Top Badges + Right-Docked Parameter Overlay
+                ZStack(alignment: .topTrailing) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        secondaryStatusStrip
+                            .padding(.horizontal, 8)
+                            .padding(.top, 3)
 
-                if let tray = activeTray {
-                    floatingControlTray(for: tray)
-                        .padding(.horizontal, 8)
-                        .padding(.top, 6)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+                        Spacer()
+
+                        VStack(spacing: 4) {
+                            if let error = appState.errorBanner {
+                                bannerToast(text: error, tint: .red)
+                            }
+                            if let warning = appState.warningBanner {
+                                bannerToast(text: warning, tint: .orange)
+                            }
+                            if let status = appState.statusBanner {
+                                bannerToast(text: status, tint: Color(red: 0.12, green: 0.58, blue: 0.25))
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.bottom, 4)
+                    }
+
+                    // Right-Side Blackmagic Panel (ISO, Shutter, WB, Tint, Dual Lens+Zoom, etc.)
+                    if let panel = activePanel {
+                        rightSidePanelContainer(for: panel)
+                            .padding(.trailing, 4)
+                            .padding(.vertical, 4)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
                 }
-
-                Spacer(minLength: 4)
-
-                VStack(spacing: 4) {
-                    if let error = appState.errorBanner {
-                        bannerToast(text: error, tint: .red)
-                    }
-                    if let warning = appState.warningBanner {
-                        bannerToast(text: warning, tint: .orange)
-                    }
-                    if let status = appState.statusBanner {
-                        bannerToast(text: status, tint: Color(red: 0.12, green: 0.58, blue: 0.25))
-                    }
-                }
-                .padding(.bottom, 6)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 bottomBlackmagicBar
                     .padding(.horizontal, 8)
-                    .padding(.bottom, 8)
+                    .padding(.bottom, 7)
             }
         }
     }
 
-    // MARK: - Top Blackmagic Status Bar (Compact, Zero-Truncation Fit for 5.8" iPhone 11 Pro)
+    // MARK: - Top Blackmagic Status Bar (Active Item Highlights Solid Blue Like Screenshot)
 
     private var topBlackmagicBar: some View {
-        HStack(alignment: .center, spacing: 6) {
+        HStack(alignment: .center, spacing: 5) {
             // Left group: REAL LENS | FPS | SHUTTER | IRIS
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 topParamButton(
                     label: appState.selectedLens.isFront ? "FRONT" : "LENS",
                     value: appState.selectedLens.focalLengthLabel,
-                    isSelected: activeTray == .lensReal,
+                    isSelected: activePanel == .lensAndZoom,
                     isLocked: false
-                ) { toggleTray(.lensReal) }
-                .disabled(appState.isRecording)
+                ) { togglePanel(.lensAndZoom) }
 
                 topParamButton(
                     label: "FPS",
                     value: formatFPSCompact(appState.targetFPS),
-                    isSelected: activeTray == .fps,
+                    isSelected: activePanel == .fps,
                     isLocked: false
-                ) { toggleTray(.fps) }
+                ) { togglePanel(.fps) }
                 .disabled(appState.isRecording)
 
                 topParamButton(
                     label: "SHUTTER",
                     value: appState.formattedShutterReadout,
-                    isSelected: activeTray == .shutter,
+                    isSelected: activePanel == .shutter,
                     isLocked: appState.manualParams.isExposureManual || appState.manualParams.lock180ShutterAngle
-                ) { toggleTray(.shutter) }
+                ) { togglePanel(.shutter) }
 
                 VStack(alignment: .leading, spacing: 0.5) {
                     Text("IRIS")
@@ -190,7 +203,7 @@ struct CameraHUDView: View {
 
             Spacer(minLength: 2)
 
-            // Center Cinema Timecode (00:00:00:00)
+            // Center Cinema Timecode
             Text(appState.formattedTimecode)
                 .font(.system(size: 17, weight: .semibold, design: .monospaced))
                 .foregroundColor(appState.isRecording ? .red : .white)
@@ -200,40 +213,40 @@ struct CameraHUDView: View {
             Spacer(minLength: 2)
 
             // Right group: ISO | WB | TINT | Format Badge | Battery
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 topParamButton(
                     label: "ISO",
                     value: "\(Int((appState.manualParams.isExposureManual ? appState.manualParams.iso : appState.liveISO).rounded()))",
-                    isSelected: activeTray == .iso,
+                    isSelected: activePanel == .iso,
                     isLocked: appState.manualParams.isExposureManual || appState.isExposureLockedForRecord
-                ) { toggleTray(.iso) }
+                ) { togglePanel(.iso) }
 
                 topParamButton(
                     label: "WB",
                     value: "\(Int((appState.manualParams.isWBManual ? appState.manualParams.wbKelvin : appState.liveWBKelvin).rounded()))K",
-                    isSelected: activeTray == .wbTint,
+                    isSelected: activePanel == .wb,
                     isLocked: appState.manualParams.isWBManual || appState.isAWBLockedForRecord
-                ) { toggleTray(.wbTint) }
+                ) { togglePanel(.wb) }
 
                 topParamButton(
                     label: "TINT",
                     value: "\(Int((appState.manualParams.isWBManual ? appState.manualParams.wbTint : appState.liveWBTint).rounded()))",
-                    isSelected: activeTray == .wbTint,
+                    isSelected: activePanel == .tint,
                     isLocked: false
-                ) { toggleTray(.wbTint) }
+                ) { togglePanel(.tint) }
 
                 // Format / Aspect Badge (OG 3K 4:3 or 4K 16:9)
                 Button {
-                    toggleTray(.format)
+                    togglePanel(.format)
                 } label: {
                     VStack(spacing: 0) {
                         Text(appState.captureMode.badgeTop)
                             .font(.system(size: 8.5, weight: .heavy))
-                            .foregroundColor(.black)
+                            .foregroundColor(activePanel == .format ? .white : .black)
                             .frame(minWidth: 32)
                             .padding(.horizontal, 3.5)
                             .padding(.vertical, 1)
-                            .background(activeTray == .format ? Color.blue : Color.white)
+                            .background(activePanel == .format ? bmBlue : Color.white)
                         Text(appState.captureMode.badgeBottom)
                             .font(.system(size: 8, weight: .bold, design: .monospaced))
                             .foregroundColor(.white)
@@ -268,24 +281,27 @@ struct CameraHUDView: View {
                 HStack(spacing: 2) {
                     Text(label)
                         .font(.system(size: 7.5, weight: .semibold))
-                        .foregroundColor(isSelected ? .cyan : .white.opacity(0.68))
+                        .foregroundColor(isSelected ? .white : .white.opacity(0.68))
                         .lineLimit(1)
                     if isLocked {
                         Image(systemName: "lock.fill")
                             .font(.system(size: 6.5, weight: .bold))
                             .foregroundColor(.white)
                             .padding(1.5)
-                            .background(Color.blue)
+                            .background(isSelected ? Color.black.opacity(0.35) : bmBlue)
                             .clipShape(RoundedRectangle(cornerRadius: 2))
                     }
                 }
                 Text(value)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(isSelected ? .cyan : .white)
+                    .foregroundColor(.white)
                     .lineLimit(1)
             }
             .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, isSelected ? 5 : 2)
             .padding(.vertical, 2)
+            .background(isSelected ? bmBlue : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -310,11 +326,11 @@ struct CameraHUDView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    // MARK: - Secondary Status Row (Thermal Badge + LUT + GDA + EIS + CAMM/GCSV + Codec)
+    // MARK: - Secondary Status Row (Left-Aligned Badges; Leaves Right Clear for Panels)
 
     private var secondaryStatusStrip: some View {
         HStack(spacing: 6) {
-            // Visible Thermal Temperature State Badge
+            // Thermal Status Badge
             HStack(spacing: 3) {
                 Image(systemName: appState.thermalLevel.icon)
                     .font(.system(size: 9, weight: .bold))
@@ -326,10 +342,7 @@ struct CameraHUDView: View {
             .padding(.vertical, 2)
             .background(Color.black.opacity(0.6))
             .clipShape(RoundedRectangle(cornerRadius: 3))
-            .overlay(
-                RoundedRectangle(cornerRadius: 3)
-                    .stroke(appState.thermalLevel.color.opacity(0.55), lineWidth: 0.7)
-            )
+            .overlay(RoundedRectangle(cornerRadius: 3).stroke(appState.thermalLevel.color.opacity(0.55), lineWidth: 0.7))
 
             // LUT Badge
             Button {
@@ -345,7 +358,7 @@ struct CameraHUDView: View {
                     .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.white.opacity(0.5), lineWidth: 0.7))
             }
 
-            // Gamma Display Assist Badge (tap to toggle Log vs Rec.709 Assist!)
+            // Gamma Display Assist Badge
             if appState.colorProfile.usesSoftwareLog && (appState.lutMode == .off || appState.activeLUT == nil) {
                 Button {
                     appState.enableGammaAssist.toggle()
@@ -361,7 +374,6 @@ struct CameraHUDView: View {
                 }
             }
 
-            // Live Gyro-EIS or Native ISP Badge
             if appState.gyroEISLevel.isActive {
                 Text("EIS \(appState.gyroEISLevel.shortBadge)")
                     .font(.system(size: 8, weight: .bold, design: .monospaced))
@@ -380,13 +392,12 @@ struct CameraHUDView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 3))
             }
 
-            // Sidecar .gcsv Gyroflow Status Badge
             if appState.isGCSVReady || appState.isGCSVRecordingActive {
                 HStack(spacing: 3) {
                     Circle()
                         .fill(appState.isGCSVRecordingActive ? Color.red : Color.white)
                         .frame(width: 5, height: 5)
-                    Text(appState.isGCSVRecordingActive ? "GCSV REC" : "GCSV READY")
+                    Text(appState.isGCSVRecordingActive ? "GCSV REC" : "GCSV")
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
                         .foregroundColor(appState.isGCSVRecordingActive ? .red : .white)
                 }
@@ -394,6 +405,21 @@ struct CameraHUDView: View {
                 .padding(.vertical, 2)
                 .background(Color.black.opacity(0.55))
                 .clipShape(RoundedRectangle(cornerRadius: 3))
+            }
+
+            if appState.isDigitalZoomActive {
+                Button {
+                    togglePanel(.lensAndZoom)
+                } label: {
+                    Text("ZOOM \(appState.effectiveFocalLengthLabel)")
+                        .font(.system(size: 8, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.orange)
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
+                .buttonStyle(.plain)
             }
 
             if appState.isSlowShutterCurrentlyActive {
@@ -406,34 +432,13 @@ struct CameraHUDView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 3))
             }
 
-            Spacer()
-
-            // Dedicated Digital Zoom Button (separate from top-left Real Lens!)
-            Button {
-                toggleTray(.digitalZoom)
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "plus.magnifyingglass")
-                        .font(.system(size: 8.5, weight: .bold))
-                    Text(appState.isDigitalZoomActive ? "ZOOM \(appState.effectiveFocalLengthLabel)" : "ZOOM 1x")
-                        .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
-                }
-                .foregroundColor(appState.isDigitalZoomActive || activeTray == .digitalZoom ? .black : .white)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2.5)
-                .background(appState.isDigitalZoomActive || activeTray == .digitalZoom ? Color.orange : Color.black.opacity(0.6))
-                .clipShape(RoundedRectangle(cornerRadius: 4))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 4)
-                        .stroke(Color.white.opacity(0.35), lineWidth: 0.7)
-                )
+            if activePanel == nil {
+                Spacer()
+                Text("\(appState.codec.shortLabel) • \(Int(appState.bitrateMbps))M • \(appState.viewfinderResolution.shortLabel)")
+                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.62))
+                    .lineLimit(1)
             }
-            .buttonStyle(.plain)
-
-            Text("\(appState.codec.shortLabel) • \(Int(appState.bitrateMbps))M • \(appState.viewfinderResolution.shortLabel)")
-                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                .foregroundColor(.white.opacity(0.65))
-                .lineLimit(1)
 
             if appState.droppedFrameCount > 0 {
                 Text("DROP \(appState.droppedFrameCount)")
@@ -445,6 +450,606 @@ struct CameraHUDView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 3))
             }
         }
+    }
+
+    // MARK: - Right-Docked Blackmagic Parameter Panels (Matches Both Reference Screenshots!)
+
+    @ViewBuilder
+    private func rightSidePanelContainer(for panel: ActiveRightPanel) -> some View {
+        Group {
+            switch panel {
+            case .lensAndZoom:
+                dualLensAndZoomRightPanel
+            case .iso:
+                isoRightPanel
+            case .shutter:
+                shutterRightPanel
+            case .wb:
+                wbRightPanel
+            case .tint:
+                tintRightPanel
+            case .fps:
+                fpsRightPanel
+            case .format:
+                formatRightPanel
+            case .focus:
+                focusRightPanel
+            case .exposureEV:
+                exposureEVRightPanel
+            case .assistGuides:
+                assistGuidesRightPanel
+            case .audioQuick:
+                audioQuickRightPanel
+            }
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 8)
+        .background(
+            LinearGradient(
+                colors: [Color.black.opacity(0.55), Color.black.opacity(0.82)],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.white.opacity(0.14), lineWidth: 0.75)
+        )
+    }
+
+    // MARK: Panel 1 — Dual-Column Digital Zoom (Left) + Real Physical Lenses (Right) [Screenshot 2]
+
+    private var dualLensAndZoomRightPanel: some View {
+        HStack(alignment: .center, spacing: 10) {
+            // LEFT COLUMN: Digital Zoom (85mm / 50mm / 35mm / 1x + Vertical Drag Bar)
+            VStack(spacing: 6) {
+                ForEach([FocalLengthPreset.mm85, .mm50, .mm35]) { preset in
+                    let enabled = preset.focalMM >= appState.selectedLens.nativeFocalLengthMM - 0.5
+                    let selected = appState.isDigitalZoomActive && abs(appState.targetFocalLengthMM - preset.focalMM) <= 2.0
+                    Button {
+                        appState.selectDigitalZoomPreset(preset)
+                    } label: {
+                        Text(preset.label)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(selected ? .white : .white.opacity(enabled ? 0.92 : 0.3))
+                            .frame(width: 48, height: 34)
+                            .background(selected ? bmBlue : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!enabled)
+                }
+
+                // Native 1x Digital Zoom Reset Button (Bright Blue Rounded Box like Blackmagic SS!)
+                Button {
+                    appState.resetDigitalZoomToNative()
+                } label: {
+                    Text("1×")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 48, height: 38)
+                        .background(!appState.isDigitalZoomActive ? bmBlue : Color.white.opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                // Fine Digital Zoom Readout + Mini Stepper
+                HStack(spacing: 4) {
+                    Button {
+                        appState.setFocalLengthMM(appState.targetFocalLengthMM - 2.0)
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 21, height: 22)
+                            .background(Color.white.opacity(0.14))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        appState.setFocalLengthMM(appState.targetFocalLengthMM + 2.0)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 21, height: 22)
+                            .background(Color.white.opacity(0.14))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Text(appState.effectiveFocalLengthLabel)
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(appState.isDigitalZoomActive ? .orange : .white.opacity(0.65))
+            }
+
+            Divider()
+                .frame(maxHeight: 210)
+                .background(Color.white.opacity(0.16))
+
+            // RIGHT COLUMN: Real Physical Lenses (52mm, 26mm, 13mm, Front) [Exact Screenshot 2 Order!]
+            VStack(spacing: 8) {
+                let orderedLenses: [CameraLens] = [.telephoto, .wide, .ultraWide, .front]
+                ForEach(orderedLenses.filter { appState.availableLenses.contains($0) }) { lens in
+                    let isSelected = appState.selectedLens == lens
+                    Button {
+                        appState.selectLens(lens)
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: lens.isFront ? "person.crop.square" : "camera.aperture")
+                                .font(.system(size: 18, weight: .regular))
+                            Text(lens.isFront ? "Front" : lens.focalLengthLabel)
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .frame(width: 50, height: 46)
+                        .background(isSelected ? bmBlue : Color.clear)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(appState.isRecording)
+                }
+            }
+        }
+    }
+
+    // MARK: Panel 2 — ISO Right-Side Vertical Dial & Presets [Exact Screenshot 1!]
+
+    private var isoRightPanel: some View {
+        let currentISO = appState.manualParams.isExposureManual ? appState.manualParams.iso : appState.liveISO
+        let presets: [Float] = [3200, 1600, 800, 400, 200, 100, 50].filter {
+            $0 >= appState.deviceBounds.minISO && $0 <= appState.deviceBounds.maxISO
+        }
+
+        return VStack(spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                // Left: Vertical Drag Wheel with Blue Pointer Needle
+                VerticalBlackmagicDial(
+                    value: Binding(
+                        get: { Double(currentISO) },
+                        set: { val in
+                            appState.updateExposure { p in
+                                p.isExposureManual = true
+                                p.iso = Float(val)
+                            }
+                        }
+                    ),
+                    range: Double(appState.deviceBounds.minISO)...Double(appState.deviceBounds.maxISO),
+                    displayText: "\(Int(currentISO.rounded()))",
+                    accentColor: bmBlue
+                )
+
+                // Right: Stacked Preset Numbers (1600 / 800 / 400 / 200 / 100)
+                VStack(spacing: 6) {
+                    ForEach(presets, id: \.self) { isoVal in
+                        let isSel = appState.manualParams.isExposureManual && abs(currentISO - isoVal) < (isoVal * 0.12)
+                        Button {
+                            appState.updateExposure { p in
+                                p.isExposureManual = true
+                                p.iso = isoVal
+                            }
+                        } label: {
+                            Text("\(Int(isoVal))")
+                                .font(.system(size: 12.5, weight: isSel ? .bold : .medium))
+                                .foregroundColor(isSel ? .white : .white.opacity(0.85))
+                                .frame(width: 44, height: 24)
+                                .background(isSel ? bmBlue : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Bottom Auto / Manual + Auto-Lock on Record Chips
+            HStack(spacing: 6) {
+                panelChip(
+                    title: appState.manualParams.isExposureManual ? "MANUAL" : "AUTO",
+                    isSelected: !appState.manualParams.isExposureManual,
+                    activeColor: bmBlue
+                ) { appState.toggleExposureManual() }
+
+                panelChip(
+                    title: appState.isoAutoLockOnRecord ? "REC LOCK" : "NO LOCK",
+                    isSelected: appState.isoAutoLockOnRecord,
+                    activeColor: .orange
+                ) { appState.isoAutoLockOnRecord.toggle() }
+            }
+        }
+    }
+
+    // MARK: Panel 3 — Unified Shutter (1/4 Slow Shutter -> 1/8000 Max) on Right Side
+
+    private var shutterRightPanel: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                // Scrollable Full Shutter Speed List (1/4 .. 1/8000)
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 4) {
+                        ForEach(unifiedShutterDenominators, id: \.self) { denom in
+                            let sec = 1.0 / Double(denom)
+                            let isSlow = sec > (1.0 / max(appState.targetFPS, 1.0)) + 0.002
+                            let isSel = appState.manualParams.isExposureManual &&
+                                !appState.manualParams.lock180ShutterAngle &&
+                                abs(appState.manualParams.shutterSeconds - sec) < (sec * 0.12)
+                            Button {
+                                appState.updateExposure { p in
+                                    p.isExposureManual = true
+                                    p.lock180ShutterAngle = false
+                                    p.shutterSeconds = sec
+                                }
+                            } label: {
+                                Text("1/\(denom)")
+                                    .font(.system(size: 12, weight: isSel ? .bold : .medium, design: .monospaced))
+                                    .foregroundColor(isSel ? .white : (isSlow ? .orange : .white.opacity(0.9)))
+                                    .frame(width: 58, height: 24)
+                                    .background(isSel ? bmBlue : Color.white.opacity(0.08))
+                                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(height: 176)
+
+                // Right Column: Quick Modes (180° Lock, Auto, Unit)
+                VStack(spacing: 7) {
+                    panelChip(
+                        title: "180°",
+                        isSelected: appState.manualParams.lock180ShutterAngle,
+                        activeColor: bmBlue
+                    ) { appState.toggleShutter180Lock() }
+
+                    panelChip(
+                        title: appState.manualParams.isExposureManual ? "MAN" : "AUTO",
+                        isSelected: !appState.manualParams.isExposureManual,
+                        activeColor: bmBlue
+                    ) { appState.toggleExposureManual() }
+
+                    Divider().frame(width: 44).background(Color.white.opacity(0.2))
+
+                    ForEach([4, 8, 48, 60, 120], id: \.self) { quickDenom in
+                        let sec = 1.0 / Double(quickDenom)
+                        Button {
+                            appState.updateExposure { p in
+                                p.isExposureManual = true
+                                p.lock180ShutterAngle = false
+                                p.shutterSeconds = sec
+                            }
+                        } label: {
+                            Text("1/\(quickDenom)")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundColor(quickDenom < Int(appState.targetFPS) ? .orange : .white.opacity(0.85))
+                                .frame(width: 46, height: 22)
+                                .background(Color.white.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Panel 4 — White Balance (Vertical Dial + Named Presets: Shade, Cloudy, Day, Fluor, Tungsten)
+
+    private var wbRightPanel: some View {
+        let currentK = appState.manualParams.isWBManual ? appState.manualParams.wbKelvin : appState.liveWBKelvin
+        let wbPresets: [(name: String, icon: String, kelvin: Float)] = [
+            ("Shade",  "cloud.fill",       7500),
+            ("Cloudy", "cloud.sun.fill",   6500),
+            ("Day",    "sun.max.fill",     5600),
+            ("Fluor",  "lightbulb.fill",   4300),
+            ("Tung",   "lamp.desk.fill",   3200),
+            ("Warm",   "flame.fill",       2500)
+        ]
+
+        return VStack(spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                VerticalBlackmagicDial(
+                    value: Binding(
+                        get: { Double(currentK) },
+                        set: { val in
+                            appState.updateWhiteBalance { p in
+                                p.isWBManual = true
+                                p.wbKelvin = Float((val / 50.0).rounded() * 50.0)
+                            }
+                        }
+                    ),
+                    range: 2000...10000,
+                    displayText: "\(Int(currentK.rounded()))K",
+                    accentColor: bmBlue
+                )
+
+                VStack(spacing: 5) {
+                    ForEach(wbPresets, id: \.name) { preset in
+                        let isSel = appState.manualParams.isWBManual && abs(currentK - preset.kelvin) < 180
+                        Button {
+                            appState.updateWhiteBalance { p in
+                                p.isWBManual = true
+                                p.wbKelvin = preset.kelvin
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: preset.icon)
+                                    .font(.system(size: 9.5))
+                                    .frame(width: 12)
+                                Text(preset.name)
+                                    .font(.system(size: 10.5, weight: isSel ? .bold : .semibold))
+                                Spacer(minLength: 2)
+                                Text("\(Int(preset.kelvin))")
+                                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                                    .foregroundColor(isSel ? .white.opacity(0.9) : .white.opacity(0.55))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 6)
+                            .frame(width: 88, height: 24)
+                            .background(isSel ? bmBlue : Color.white.opacity(0.08))
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                panelChip(
+                    title: appState.manualParams.isWBManual ? "MANUAL" : "AWB",
+                    isSelected: !appState.manualParams.isWBManual,
+                    activeColor: bmBlue
+                ) { appState.toggleWBManual() }
+
+                panelChip(
+                    title: appState.awbAutoLockOnRecord ? "REC LOCK" : "NO LOCK",
+                    isSelected: appState.awbAutoLockOnRecord,
+                    activeColor: .orange
+                ) { appState.awbAutoLockOnRecord.toggle() }
+            }
+        }
+    }
+
+    // MARK: Panel 5 — Tint Vertical Dial & Presets on Right Side
+
+    private var tintRightPanel: some View {
+        let currentTint = appState.manualParams.isWBManual ? appState.manualParams.wbTint : appState.liveWBTint
+
+        return VStack(spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                VerticalBlackmagicDial(
+                    value: Binding(
+                        get: { Double(currentTint) },
+                        set: { val in
+                            appState.updateWhiteBalance { p in
+                                p.isWBManual = true
+                                p.wbTint = Float(val.rounded())
+                            }
+                        }
+                    ),
+                    range: -150...150,
+                    displayText: String(format: "%+.0f", currentTint),
+                    accentColor: .green
+                )
+
+                VStack(spacing: 7) {
+                    ForEach([50, 25, 10, 0, -10, -25, -50], id: \.self) { t in
+                        let isSel = appState.manualParams.isWBManual && abs(currentTint - Float(t)) < 3
+                        Button {
+                            appState.updateWhiteBalance { p in
+                                p.isWBManual = true
+                                p.wbTint = Float(t)
+                            }
+                        } label: {
+                            Text(t > 0 ? "+\(t)" : "\(t)")
+                                .font(.system(size: 12, weight: isSel ? .bold : .medium, design: .monospaced))
+                                .foregroundColor(.white)
+                                .frame(width: 44, height: 22)
+                                .background(isSel ? Color.green.opacity(0.8) : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            panelChip(
+                title: appState.manualParams.isWBManual ? "MANUAL WB" : "AWB",
+                isSelected: !appState.manualParams.isWBManual,
+                activeColor: bmBlue
+            ) { appState.toggleWBManual() }
+        }
+    }
+
+    // MARK: Panel 6 — FPS on Right Side
+
+    private var fpsRightPanel: some View {
+        VStack(spacing: 6) {
+            Text("FPS")
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                .foregroundColor(.white.opacity(0.6))
+            ForEach(appState.supportedFPSPresets.reversed(), id: \.self) { fps in
+                let isSel = abs(appState.targetFPS - fps) < 0.1
+                Button {
+                    appState.selectFPS(fps)
+                } label: {
+                    Text("\(formatFPSCompact(fps))")
+                        .font(.system(size: 14, weight: isSel ? .bold : .medium, design: .monospaced))
+                        .foregroundColor(.white)
+                        .frame(width: 58, height: 30)
+                        .background(isSel ? bmBlue : Color.white.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // MARK: Panel 7 — Format / Aspect (Open Gate 4:3 + 16:9 + Unlocked) on Right Side
+
+    private var formatRightPanel: some View {
+        VStack(spacing: 6) {
+            Text("FORMAT")
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                .foregroundColor(.white.opacity(0.6))
+            ForEach(CaptureMode.allCases) { mode in
+                let isSel = appState.captureMode == mode
+                Button {
+                    appState.selectCaptureMode(mode)
+                } label: {
+                    Text(mode.shortLabel)
+                        .font(.system(size: 11.5, weight: isSel ? .bold : .medium, design: .monospaced))
+                        .foregroundColor(.white)
+                        .frame(width: 96, height: 28)
+                        .background(isSel ? bmBlue : Color.white.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // MARK: Panel 8 — Focus Vertical Dial on Right Side
+
+    private var focusRightPanel: some View {
+        let pos = appState.manualParams.isFocusManual ? appState.manualParams.focusLensPosition : appState.liveFocusPosition
+        return VStack(spacing: 8) {
+            if appState.deviceBounds.supportsManualFocus {
+                VerticalBlackmagicDial(
+                    value: Binding(
+                        get: { Double(pos) },
+                        set: { val in
+                            appState.updateFocus { p in
+                                p.isFocusManual = true
+                                p.focusLensPosition = Float(val)
+                            }
+                        }
+                    ),
+                    range: 0.0...1.0,
+                    displayText: String(format: "%.2f", pos),
+                    accentColor: .cyan
+                )
+            } else {
+                Text("Fixed\nFocus")
+                    .font(.caption.bold())
+                    .foregroundColor(.orange)
+                    .multilineTextAlignment(.center)
+                    .padding(10)
+            }
+
+            panelChip(
+                title: appState.manualParams.isFocusManual ? "MF" : "AF",
+                isSelected: appState.manualParams.isFocusManual,
+                activeColor: bmBlue
+            ) { appState.toggleFocusManual() }
+
+            panelChip(
+                title: "PEAK",
+                isSelected: appState.enablePeaking,
+                activeColor: .green
+            ) {
+                appState.enablePeaking.toggle()
+                appState.syncPipelineRenderConfig()
+            }
+        }
+    }
+
+    // MARK: Panel 9 — Exposure EV Bias + AE/AF/WB Lock on Right Side
+
+    private var exposureEVRightPanel: some View {
+        VStack(spacing: 8) {
+            VerticalBlackmagicDial(
+                value: Binding(
+                    get: { Double(appState.manualParams.exposureBiasEV) },
+                    set: { val in
+                        appState.updateExposure { p in
+                            p.isExposureManual = false
+                            p.exposureBiasEV = Float((val * 4.0).rounded() / 4.0)
+                        }
+                    }
+                ),
+                range: -2.0...2.0,
+                displayText: String(format: "%+.1f EV", appState.manualParams.exposureBiasEV),
+                accentColor: bmBlue
+            )
+
+            panelChip(
+                title: "AE/AF LOCK",
+                isSelected: appState.isAEAFWBLocked,
+                activeColor: .orange
+            ) { appState.toggleAEAFWBLock() }
+        }
+    }
+
+    // MARK: Panel 10 — Monitor Assist & Frame Guides on Right Side
+
+    private var assistGuidesRightPanel: some View {
+        VStack(spacing: 6) {
+            Text("ASSIST")
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .foregroundColor(.white.opacity(0.6))
+
+            panelChip(title: "GDA 709", isSelected: appState.enableGammaAssist, activeColor: .yellow) {
+                appState.enableGammaAssist.toggle()
+                appState.syncPipelineRenderConfig()
+            }
+            panelChip(title: "ZEBRA", isSelected: appState.enableZebra, activeColor: bmBlue) {
+                appState.enableZebra.toggle()
+                appState.syncPipelineRenderConfig()
+            }
+            panelChip(title: "PEAKING", isSelected: appState.enablePeaking, activeColor: .green) {
+                appState.enablePeaking.toggle()
+                appState.syncPipelineRenderConfig()
+            }
+            panelChip(title: "FALSE CLR", isSelected: appState.enableFalseColor, activeColor: .orange) {
+                appState.enableFalseColor.toggle()
+                appState.syncPipelineRenderConfig()
+            }
+
+            Divider().frame(width: 72).background(Color.white.opacity(0.2))
+
+            ForEach(FrameGuideOption.allCases) { g in
+                panelChip(title: g.shortLabel, isSelected: appState.frameGuide == g, activeColor: bmBlue) {
+                    appState.frameGuide = g
+                }
+            }
+        }
+    }
+
+    // MARK: Panel 11 — Audio Input Quick Picker on Right Side
+
+    private var audioQuickRightPanel: some View {
+        VStack(spacing: 6) {
+            Text("AUDIO IN")
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .foregroundColor(.white.opacity(0.6))
+            ForEach(appState.audioInputs) { input in
+                let isSel = appState.activeAudioInputName.localizedCaseInsensitiveContains(input.name)
+                panelChip(title: input.name, isSelected: isSel, activeColor: bmBlue) {
+                    appState.selectAudioInput(uid: input.id)
+                }
+            }
+        }
+    }
+
+    private func panelChip(
+        title: String,
+        isSelected: Bool,
+        activeColor: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundColor(isSelected && activeColor == .yellow ? .black : .white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .frame(minWidth: 62)
+                .background(isSelected ? activeColor : Color.white.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Bottom Blackmagic Strip
@@ -472,7 +1077,7 @@ struct CameraHUDView: View {
                 micName: appState.activeAudioInputName,
                 levels: appState.audioMeterLevels
             ) {
-                toggleTray(.audioQuick)
+                togglePanel(.audioQuick)
             }
         }
     }
@@ -504,7 +1109,7 @@ struct CameraHUDView: View {
                         ZStack(alignment: .leading) {
                             Capsule().fill(Color.white.opacity(0.22))
                             Capsule()
-                                .fill(appState.storageSummary.usedFraction > 0.9 ? Color.red : Color.blue)
+                                .fill(appState.storageSummary.usedFraction > 0.9 ? Color.red : bmBlue)
                                 .frame(width: geo.size.width * CGFloat(appState.storageSummary.usedFraction))
                         }
                     }
@@ -529,37 +1134,40 @@ struct CameraHUDView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Right Inner Tool Column
+    // MARK: - Right Inner Tool Column (Matches Blackmagic Screenshots 1 & 2!)
 
     private var rightToolStrip: some View {
         VStack(spacing: 0) {
             Spacer(minLength: 8)
 
+            // 1. Guides & Assist
             railToolButton(
                 systemImage: "viewfinder",
-                isActive: activeTray == .assistGuides || appState.enableZebra || appState.enablePeaking || appState.enableFalseColor,
+                isActive: activePanel == .assistGuides || appState.enableZebra || appState.enablePeaking || appState.enableFalseColor,
                 badgeText: nil
-            ) { toggleTray(.assistGuides) }
+            ) { togglePanel(.assistGuides) }
 
             Spacer(minLength: 5)
 
+            // 2. Focus (A/M)
             railToolButton(
                 systemImage: "camera.metering.center.weighted",
-                isActive: activeTray == .focus || appState.manualParams.isFocusManual,
+                isActive: activePanel == .focus || appState.manualParams.isFocusManual,
                 badgeText: appState.manualParams.isFocusManual ? "M" : "A"
-            ) { toggleTray(.focus) }
+            ) { togglePanel(.focus) }
 
             Spacer(minLength: 5)
 
+            // 3. Exposure / EV (+/-)
             railToolButton(
                 systemImage: "plusminus.circle",
-                isActive: activeTray == .exposureEV,
+                isActive: activePanel == .exposureEV || activePanel == .iso,
                 badgeText: nil
-            ) { toggleTray(.exposureEV) }
+            ) { togglePanel(.exposureEV) }
 
             Spacer(minLength: 8)
 
-            // BIG Blackmagic Record Trigger
+            // 4. BIG Blackmagic Record Trigger
             Button {
                 appState.toggleRecording()
             } label: {
@@ -583,17 +1191,16 @@ struct CameraHUDView: View {
 
             Spacer(minLength: 8)
 
-            // Flip Front / Back Camera Quick Button
+            // 5. Lens & Digital Zoom Dual-Panel Trigger (Matches Screenshot 2 Blue Lens Circle!)
             railToolButton(
-                systemImage: "arrow.triangle.2.circlepath.camera",
-                isActive: appState.selectedLens.isFront,
-                badgeText: appState.selectedLens.isFront ? "F" : nil
-            ) { appState.toggleFrontBackCamera() }
-            .disabled(appState.isRecording)
+                systemImage: "smallcircle.filled.circle",
+                isActive: activePanel == .lensAndZoom || appState.isDigitalZoomActive,
+                badgeText: appState.isDigitalZoomActive ? "Z" : nil
+            ) { togglePanel(.lensAndZoom) }
 
             Spacer(minLength: 5)
 
-            // Quick LUT Toggle
+            // 6. Quick LUT Toggle
             Button {
                 appState.toggleLUTQuick()
             } label: {
@@ -615,7 +1222,7 @@ struct CameraHUDView: View {
 
             Spacer(minLength: 5)
 
-            // Quick Adaptive Gyro-EIS Cycle
+            // 7. Quick Still-Lock Gyro-EIS Cycle
             railToolButton(
                 systemImage: "gyroscope",
                 isActive: appState.gyroEISLevel.isActive,
@@ -637,14 +1244,14 @@ struct CameraHUDView: View {
         Button(action: action) {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 19, weight: .light))
-                    .foregroundColor(isActive ? .cyan : .white.opacity(0.9))
+                    .font(.system(size: 20, weight: .light))
+                    .foregroundColor(isActive ? bmBlue : .white.opacity(0.9))
                     .frame(width: 38, height: 32)
 
                 if let badge = badgeText {
                     Text(badge)
                         .font(.system(size: 8, weight: .heavy, design: .monospaced))
-                        .foregroundColor(isActive ? .cyan : .white)
+                        .foregroundColor(isActive ? bmBlue : .white)
                         .offset(x: 2, y: 1)
                 }
             }
@@ -657,7 +1264,7 @@ struct CameraHUDView: View {
     private var rightNavigationSidebar: some View {
         VStack(spacing: 8) {
             Spacer()
-            sidebarNavButton(title: "Camera", icon: "video", isSelected: true) { activeTray = nil }
+            sidebarNavButton(title: "Camera", icon: "video", isSelected: true) { activePanel = nil }
             sidebarNavButton(title: "Media", icon: "play.rectangle", isSelected: false) { showMediaBrowser = true }
             sidebarNavButton(title: "Gyro", icon: "gyroscope", isSelected: false) { presentedSettingsTab = .stabilization }
             sidebarNavButton(title: "Settings", icon: "gearshape", isSelected: false) { presentedSettingsTab = .recordFormat }
@@ -674,7 +1281,7 @@ struct CameraHUDView: View {
                 Image(systemName: icon).font(.system(size: 18, weight: .light))
                 Text(title).font(.system(size: 9, weight: .medium))
             }
-            .foregroundColor(isSelected ? Color(red: 0.25, green: 0.58, blue: 1.0) : .white.opacity(0.82))
+            .foregroundColor(isSelected ? bmBlue : .white.opacity(0.82))
             .frame(width: 50, height: 52)
             .background(isSelected ? Color(red: 0.07, green: 0.14, blue: 0.24) : Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -682,399 +1289,9 @@ struct CameraHUDView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Interactive Floating Parameter Trays
-
-    @ViewBuilder
-    private func floatingControlTray(for tray: ActiveHUDTray) -> some View {
-        VStack(spacing: 6) {
-            switch tray {
-            case .lensReal:
-                // Real Physical Lenses ONLY (13mm 0.5x / 26mm 1x / 52mm 2x / Front 23mm)
-                HStack(spacing: 6) {
-                    ForEach(appState.availableLenses) { lens in
-                        trayChip(
-                            title: lens.isFront ? "FRONT (\(lens.focalLengthLabel))" : "\(lens.focalLengthLabel) (\(lens.label))",
-                            isSelected: appState.selectedLens == lens
-                        ) {
-                            appState.selectLens(lens)
-                        }
-                    }
-                    Spacer(minLength: 4)
-                    closeTrayButton
-                }
-
-            case .digitalZoom:
-                // Dedicated Pure Digital Zoom Tray (1x Native, 35mm, 50mm, 85mm + smooth mm slider)
-                HStack(spacing: 6) {
-                    trayChip(
-                        title: "1x (\(appState.selectedLens.focalLengthLabel))",
-                        isSelected: !appState.isDigitalZoomActive
-                    ) {
-                        appState.resetDigitalZoomToNative()
-                    }
-
-                    ForEach([FocalLengthPreset.mm35, .mm50, .mm85]) { preset in
-                        let enabled = preset.focalMM >= appState.selectedLens.nativeFocalLengthMM - 0.5
-                        let selected = appState.isDigitalZoomActive && abs(appState.targetFocalLengthMM - preset.focalMM) <= 2.0
-                        trayChip(title: preset.label, isSelected: selected) {
-                            appState.selectDigitalZoomPreset(preset)
-                        }
-                        .opacity(enabled ? 1.0 : 0.35)
-                        .disabled(!enabled)
-                    }
-
-                    Spacer(minLength: 4)
-                    closeTrayButton
-                }
-
-                HStack(spacing: 8) {
-                    Text("DIGITAL")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.65))
-                    Slider(
-                        value: Binding(
-                            get: { appState.targetFocalLengthMM },
-                            set: { appState.setFocalLengthMM($0) }
-                        ),
-                        in: appState.selectedLens.nativeFocalLengthMM...(appState.selectedLens.nativeFocalLengthMM * 4.0),
-                        step: 1.0
-                    )
-                    .tint(.orange)
-                    Text("\(Int(appState.targetFocalLengthMM.rounded()))mm (\(String(format: "%.1fx", appState.currentDigitalZoomFactor)))")
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(.orange)
-                        .frame(minWidth: 74, alignment: .trailing)
-                }
-
-            case .fps:
-                HStack(spacing: 6) {
-                    ForEach(appState.supportedFPSPresets, id: \.self) { fps in
-                        trayChip(
-                            title: "\(formatFPSCompact(fps)) fps",
-                            isSelected: abs(appState.targetFPS - fps) < 0.1
-                        ) { appState.selectFPS(fps) }
-                    }
-                    Spacer(minLength: 4)
-                    closeTrayButton
-                }
-
-            case .format:
-                HStack(spacing: 6) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(CaptureMode.allCases) { mode in
-                                trayChip(title: mode.shortLabel, isSelected: appState.captureMode == mode) {
-                                    appState.selectCaptureMode(mode)
-                                }
-                            }
-                        }
-                    }
-                    closeTrayButton
-                }
-
-            case .shutter:
-                // Unified Manual Shutter (1/4 Slow Shutter -> 1/8000 Max) + 180° Lock
-                HStack(spacing: 6) {
-                    trayChip(
-                        title: appState.manualParams.isExposureManual ? "MANUAL" : "AUTO",
-                        isSelected: appState.manualParams.isExposureManual
-                    ) { appState.toggleExposureManual() }
-
-                    trayChip(
-                        title: "180°",
-                        isSelected: appState.manualParams.lock180ShutterAngle
-                    ) { appState.toggleShutter180Lock() }
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 5) {
-                            ForEach(unifiedShutterDenominators, id: \.self) { denom in
-                                let sec = 1.0 / Double(denom)
-                                let isSlow = sec > (1.0 / max(appState.targetFPS, 1.0)) + 0.002
-                                let isCurrent = appState.manualParams.isExposureManual &&
-                                    !appState.manualParams.lock180ShutterAngle &&
-                                    abs(appState.manualParams.shutterSeconds - sec) < (sec * 0.12)
-                                Button {
-                                    appState.updateExposure { p in
-                                        p.isExposureManual = true
-                                        p.lock180ShutterAngle = false
-                                        p.shutterSeconds = sec
-                                    }
-                                } label: {
-                                    Text("1/\(denom)")
-                                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                        .foregroundColor(isCurrent ? .black : (isSlow ? .orange : .white))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 5)
-                                        .background(isCurrent ? Color.orange : Color.white.opacity(0.13))
-                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    closeTrayButton
-                }
-
-            case .iso:
-                HStack(spacing: 6) {
-                    trayChip(
-                        title: appState.manualParams.isExposureManual ? "MANUAL" : "AUTO",
-                        isSelected: appState.manualParams.isExposureManual
-                    ) { appState.toggleExposureManual() }
-
-                    trayChip(
-                        title: appState.isoAutoLockOnRecord ? "REC LOCK ON" : "REC LOCK OFF",
-                        isSelected: appState.isoAutoLockOnRecord
-                    ) { appState.isoAutoLockOnRecord.toggle() }
-
-                    Slider(
-                        value: Binding(
-                            get: { Double(appState.manualParams.isExposureManual ? appState.manualParams.iso : appState.liveISO) },
-                            set: { val in
-                                appState.updateExposure { p in
-                                    p.isExposureManual = true
-                                    p.iso = Float(val)
-                                }
-                            }
-                        ),
-                        in: Double(appState.deviceBounds.minISO)...Double(appState.deviceBounds.maxISO)
-                    )
-                    .tint(.orange)
-
-                    Text("ISO \(Int((appState.manualParams.isExposureManual ? appState.manualParams.iso : appState.liveISO).rounded()))")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundColor(.orange)
-                        .frame(minWidth: 62, alignment: .trailing)
-
-                    closeTrayButton
-                }
-
-            case .wbTint:
-                // Dedicated spacious WB + Tint Tray (fixes slider responsiveness & touch targets!)
-                HStack(spacing: 6) {
-                    trayChip(
-                        title: appState.manualParams.isWBManual ? "MANUAL WB" : "AWB",
-                        isSelected: appState.manualParams.isWBManual
-                    ) { appState.toggleWBManual() }
-
-                    trayChip(
-                        title: appState.awbAutoLockOnRecord ? "REC LOCK ON" : "REC LOCK OFF",
-                        isSelected: appState.awbAutoLockOnRecord
-                    ) { appState.awbAutoLockOnRecord.toggle() }
-
-                    ForEach([3200, 4500, 5600, 6500], id: \.self) { k in
-                        let isSel = appState.manualParams.isWBManual && abs(appState.manualParams.wbKelvin - Float(k)) < 150
-                        trayChip(title: "\(k)K", isSelected: isSel) {
-                            appState.updateWhiteBalance { p in
-                                p.isWBManual = true
-                                p.wbKelvin = Float(k)
-                            }
-                        }
-                    }
-                    Spacer(minLength: 4)
-                    closeTrayButton
-                }
-
-                HStack(spacing: 10) {
-                    Text("WB")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.7))
-                        .frame(width: 28, alignment: .leading)
-
-                    Slider(
-                        value: Binding(
-                            get: { Double(appState.manualParams.isWBManual ? appState.manualParams.wbKelvin : appState.liveWBKelvin) },
-                            set: { val in
-                                appState.updateWhiteBalance { p in
-                                    p.isWBManual = true
-                                    p.wbKelvin = Float(val)
-                                }
-                            }
-                        ),
-                        in: 2000...10000,
-                        step: 50
-                    )
-                    .tint(.orange)
-
-                    Text("\(Int((appState.manualParams.isWBManual ? appState.manualParams.wbKelvin : appState.liveWBKelvin).rounded()))K")
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(.orange)
-                        .frame(width: 46, alignment: .trailing)
-
-                    Divider().frame(height: 16).background(Color.white.opacity(0.2))
-
-                    Text("TINT")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.7))
-
-                    Slider(
-                        value: Binding(
-                            get: { Double(appState.manualParams.isWBManual ? appState.manualParams.wbTint : appState.liveWBTint) },
-                            set: { val in
-                                appState.updateWhiteBalance { p in
-                                    p.isWBManual = true
-                                    p.wbTint = Float(val)
-                                }
-                            }
-                        ),
-                        in: -150...150,
-                        step: 1
-                    )
-                    .tint(.green)
-
-                    Text(String(format: "%+.0f", appState.manualParams.isWBManual ? appState.manualParams.wbTint : appState.liveWBTint))
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(.green)
-                        .frame(width: 34, alignment: .trailing)
-                }
-
-            case .focus:
-                HStack(spacing: 8) {
-                    trayChip(
-                        title: appState.manualParams.isFocusManual ? "MF" : "AF",
-                        isSelected: appState.manualParams.isFocusManual
-                    ) { appState.toggleFocusManual() }
-
-                    if appState.deviceBounds.supportsManualFocus {
-                        Slider(
-                            value: Binding(
-                                get: { Double(appState.manualParams.isFocusManual ? appState.manualParams.focusLensPosition : appState.liveFocusPosition) },
-                                set: { val in
-                                    appState.updateFocus { p in
-                                        p.isFocusManual = true
-                                        p.focusLensPosition = Float(val)
-                                    }
-                                }
-                            ),
-                            in: 0.0...1.0
-                        )
-                        .tint(.cyan)
-
-                        Text(String(format: "%.2f", appState.manualParams.isFocusManual ? appState.manualParams.focusLensPosition : appState.liveFocusPosition))
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundColor(.cyan)
-                    } else {
-                        Text("\(appState.selectedLens.label) = Fixed Focus")
-                            .font(.caption)
-                            .foregroundColor(.orange)
-                    }
-
-                    trayChip(title: "PEAK", isSelected: appState.enablePeaking) {
-                        appState.enablePeaking.toggle()
-                        appState.syncPipelineRenderConfig()
-                    }
-                    closeTrayButton
-                }
-
-            case .exposureEV:
-                HStack(spacing: 8) {
-                    trayChip(title: "AE/AF/WB LOCK", isSelected: appState.isAEAFWBLocked) {
-                        appState.toggleAEAFWBLock()
-                    }
-                    Text("EV")
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.75))
-                    Slider(
-                        value: Binding(
-                            get: { Double(appState.manualParams.exposureBiasEV) },
-                            set: { val in
-                                appState.updateExposure { p in
-                                    p.isExposureManual = false
-                                    p.exposureBiasEV = Float(val)
-                                }
-                            }
-                        ),
-                        in: -2.0...2.0,
-                        step: 0.25
-                    )
-                    .tint(.white)
-                    Text(String(format: "%+.2f", appState.manualParams.exposureBiasEV))
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white)
-                        .frame(width: 42, alignment: .trailing)
-                    closeTrayButton
-                }
-
-            case .assistGuides:
-                HStack(spacing: 6) {
-                    trayChip(title: "GDA 709", isSelected: appState.enableGammaAssist) {
-                        appState.enableGammaAssist.toggle()
-                        appState.syncPipelineRenderConfig()
-                    }
-                    trayChip(title: "ZEBRA", isSelected: appState.enableZebra) {
-                        appState.enableZebra.toggle()
-                        appState.syncPipelineRenderConfig()
-                    }
-                    trayChip(title: "PEAK", isSelected: appState.enablePeaking) {
-                        appState.enablePeaking.toggle()
-                        appState.syncPipelineRenderConfig()
-                    }
-                    trayChip(title: "FALSE", isSelected: appState.enableFalseColor) {
-                        appState.enableFalseColor.toggle()
-                        appState.syncPipelineRenderConfig()
-                    }
-                    Divider().frame(height: 16).background(Color.white.opacity(0.25))
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 5) {
-                            ForEach(FrameGuideOption.allCases) { g in
-                                trayChip(title: g.shortLabel, isSelected: appState.frameGuide == g) {
-                                    appState.frameGuide = g
-                                }
-                            }
-                        }
-                    }
-                    closeTrayButton
-                }
-
-            case .audioQuick:
-                HStack(spacing: 6) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(appState.audioInputs) { input in
-                                trayChip(
-                                    title: input.name,
-                                    isSelected: appState.activeAudioInputName.localizedCaseInsensitiveContains(input.name)
-                                ) { appState.selectAudioInput(uid: input.id) }
-                            }
-                        }
-                    }
-                    closeTrayButton
-                }
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color(red: 0.07, green: 0.08, blue: 0.11).opacity(0.94))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 0.8))
-    }
-
-    private var closeTrayButton: some View {
-        Button {
-            withAnimation(.easeOut(duration: 0.15)) { activeTray = nil }
-        } label: {
-            Image(systemName: "xmark.circle.fill")
-                .foregroundColor(.white.opacity(0.65))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func trayChip(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                .foregroundColor(isSelected ? .black : .white)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(isSelected ? Color.orange : Color.white.opacity(0.14))
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func toggleTray(_ tray: ActiveHUDTray) {
+    private func togglePanel(_ panel: ActiveRightPanel) {
         withAnimation(.easeOut(duration: 0.16)) {
-            activeTray = (activeTray == tray) ? nil : tray
+            activePanel = (activePanel == panel) ? nil : panel
         }
     }
 
@@ -1112,5 +1329,70 @@ struct CameraHUDView: View {
 
     private func formatFPSCompact(_ fps: Double) -> String {
         abs(fps.rounded() - fps) < 0.05 ? "\(Int(fps.rounded()))" : String(format: "%.2f", fps)
+    }
+}
+
+// MARK: - Blackmagic Vertical Drag Dial (Matches Screenshot 1 Ruler + Blue Pointer)
+
+private struct VerticalBlackmagicDial: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let displayText: String
+    let accentColor: Color
+
+    @State private var dragStartValue: Double?
+
+    var body: some View {
+        let normalized = (value - range.lowerBound) / max(range.upperBound - range.lowerBound, 1e-5)
+
+        VStack(spacing: 4) {
+            Text(displayText)
+                .font(.system(size: 13.5, weight: .bold, design: .monospaced))
+                .foregroundColor(.white)
+                .lineLimit(1)
+
+            GeometryReader { geo in
+                let h = geo.size.height
+                let yPos = h * CGFloat(1.0 - min(max(normalized, 0.0), 1.0))
+
+                ZStack {
+                    // Vertical ruler tick marks
+                    VStack(spacing: 0) {
+                        ForEach(0..<15, id: \.self) { idx in
+                            HStack {
+                                Spacer()
+                                Rectangle()
+                                    .fill(Color.white.opacity(idx % 2 == 0 ? 0.45 : 0.22))
+                                    .frame(width: idx % 2 == 0 ? 14 : 8, height: 1)
+                            }
+                            if idx < 14 { Spacer(minLength: 0) }
+                        }
+                    }
+
+                    // Active pointer line (Blackmagic blue horizontal needle)
+                    Rectangle()
+                        .fill(accentColor)
+                        .frame(width: 24, height: 2.5)
+                        .position(x: geo.size.width * 0.5, y: yPos)
+                }
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { gesture in
+                            if dragStartValue == nil {
+                                dragStartValue = value
+                            }
+                            let span = range.upperBound - range.lowerBound
+                            let deltaFraction = Double(-gesture.translation.height / max(h, 40.0))
+                            let updated = (dragStartValue ?? value) + deltaFraction * span
+                            value = min(max(updated, range.lowerBound), range.upperBound)
+                        }
+                        .onEnded { _ in
+                            dragStartValue = nil
+                        }
+                )
+            }
+            .frame(width: 44, height: 148)
+        }
     }
 }

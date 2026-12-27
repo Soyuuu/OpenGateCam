@@ -251,6 +251,7 @@ final class VideoWriter {
     func appendVideo(
         sourcePixelBuffer: CVPixelBuffer,
         presentationTime pts: CMTime,
+        hostTimeSeconds: Double,
         homography: simd_float3x3,
         eisScale: Float,
         zoomScale: Float,
@@ -303,7 +304,7 @@ final class VideoWriter {
             sessionStartPTS = pts
             hasStartedSession = true
             if let cb = onFirstVideoFramePTS {
-                firstPTSCallbackToInvoke = (CMTimeGetSeconds(pts), cb)
+                firstPTSCallbackToInvoke = (hostTimeSeconds, cb)
             }
         }
 

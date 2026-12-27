@@ -56,7 +56,7 @@ struct GCSVLensCalibration: Codable, Equatable, Sendable {
     static let `default` = GCSVLensCalibration(
         readoutTimeMs: 10.5,
         readoutDirection: .leftToRight,
-        orientation: "YxZ"
+        orientation: "yXZ"
     )
 }
 
@@ -134,10 +134,12 @@ final class GCSVLogger {
         }
     }
 
+    /// Anchors `t = 0` strictly to the exact first video frame host-clock PTS (`CMClockGetHostTimeClock()`).
+    /// Starts rows at `t >= 0` (no negative pre-roll shift that offsets Gyroflow's first sample).
     func markFirstVideoFrame(ptsSeconds: Double) {
-        let preRollSamples = eisController?.samples(
-            from: ptsSeconds - prePostRollSeconds,
-            to: ptsSeconds
+        let recentSamples = eisController?.samples(
+            from: ptsSeconds - 0.020,
+            to: ptsSeconds + 0.050
         ) ?? []
 
         writerQueue.async { [weak self] in
@@ -145,12 +147,17 @@ final class GCSVLogger {
             self.firstFramePTS = ptsSeconds
             self.writeHeaderLocked()
 
-            var merged = preRollSamples + self.pendingPreFirstFrameSamples
+            var merged = recentSamples + self.pendingPreFirstFrameSamples
             self.pendingPreFirstFrameSamples.removeAll()
             merged.sort { $0.timestamp < $1.timestamp }
 
-            var lastT: Int64 = Int64.min
-            for sample in merged {
+            // Seed exact t = 0 sample from the closest IMU reading at frame #0
+            if let nearest = merged.min(by: { abs($0.timestamp - ptsSeconds) < abs($1.timestamp - ptsSeconds) }) {
+                self.pendingLines.append(Self.formatRow(tMicros: 0, sample: nearest))
+            }
+
+            var lastT: Int64 = 0
+            for sample in merged where sample.timestamp > ptsSeconds {
                 let tMicros = Int64(((sample.timestamp - ptsSeconds) * 1_000_000.0).rounded())
                 guard tMicros > lastT else { continue }
                 lastT = tMicros
@@ -173,6 +180,7 @@ final class GCSVLogger {
             }
 
             let tMicros = Int64(((sample.timestamp - anchor) * 1_000_000.0).rounded())
+            guard tMicros > 0 else { return }
             self.pendingLines.append(Self.formatRow(tMicros: tMicros, sample: sample))
 
             if sample.timestamp - self.lastFlushTimestamp >= 1.0 || self.pendingLines.count >= 100 {
@@ -219,10 +227,16 @@ final class GCSVLogger {
         let unixTimestamp = Int64(Date().timeIntervalSince1970)
         let readoutStr = String(format: "%.2f", currentCalibration.readoutTimeMs)
 
-        // Flip X/Y sign automatically if holding phone 180 deg rotated (Landscape Left)
+        // Auto-flip X/Y orientation between Landscape Right (yXZ) and Landscape Left (YxZ)
         let resolvedOrientation: String
-        if recordingLandscapeLeft && currentCalibration.orientation == "YxZ" {
-            resolvedOrientation = "yXZ"
+        if recordingLandscapeLeft {
+            switch currentCalibration.orientation {
+            case "yXZ": resolvedOrientation = "YxZ"
+            case "YxZ": resolvedOrientation = "yXZ"
+            case "YXz": resolvedOrientation = "yxZ"
+            case "yxZ": resolvedOrientation = "YXz"
+            default: resolvedOrientation = currentCalibration.orientation
+            }
         } else {
             resolvedOrientation = currentCalibration.orientation
         }

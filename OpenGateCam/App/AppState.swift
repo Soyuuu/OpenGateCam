@@ -14,7 +14,7 @@ enum CameraPermissionState: Equatable {
     case denied
 }
 
-enum FrameGuideOption: String, CaseIterable, Identifiable, Sendable {
+enum FrameGuideOption: String, CaseIterable, Identifiable, Codable, Sendable {
     case off
     case ruleOfThirds
     case scope239
@@ -85,10 +85,67 @@ enum ThermalStatusLevel: String {
     }
 }
 
+// MARK: - Complete Persisted Settings Snapshot (Never Resets Across App Restarts)
+
+private struct PersistedAppSettings: Codable {
+    var selectedLensRaw: String
+    var captureModeRaw: String
+    var useAlternateOpenGateSize: Bool
+    var targetFPS: Double
+    var selectedUnlockedFormatID: Int?
+    var mirrorFrontPreview: Bool
+
+    var isExposureManual: Bool
+    var iso: Float
+    var shutterSeconds: Double
+    var lock180ShutterAngle: Bool
+    var exposureBiasEV: Float
+    var slowShutterBackendRaw: String
+    var isWBManual: Bool
+    var wbKelvin: Float
+    var wbTint: Float
+    var isFocusManual: Bool
+    var focusLensPosition: Float
+
+    var shutterDisplayUnitRaw: String
+    var isoAutoLockOnRecord: Bool
+    var awbAutoLockOnRecord: Bool
+
+    var gyroEISLevelRaw: String
+    var nativeISPStabilizationRaw: String
+    var gcsvModeRaw: String
+
+    var colorProfileRaw: String
+    var colorMetadataRaw: String
+    var enableGammaAssist: Bool
+    var lutModeRaw: String
+    var activeLUTFileName: String?
+
+    var codecRaw: String
+    var containerRaw: String
+    var bitrateMbps: Double
+    var gopLengthRaw: Int
+    var autoExportToPhotos: Bool
+
+    var audioGainTrimDB: Float
+
+    var viewfinderResolutionRaw: String
+    var scopeTypeRaw: String
+    var enableZebra: Bool
+    var zebraThresholdPercent: Double
+    var enablePeaking: Bool
+    var peakingColorRaw: String
+    var enableFalseColor: Bool
+    var frameGuideRaw: String
+    var recordPriorityThrottle: Bool
+}
+
 // MARK: - AppState (Single Source of Truth: UI <-> All Engines)
 
 @MainActor
 final class AppState: ObservableObject {
+    private static let persistedSettingsKey = "opengatecam.persistedSettings.v1"
+
     // Core Subsystems
     let cameraEngine = CameraEngine()
     let gyroEISController = GyroEISController()
@@ -198,7 +255,6 @@ final class AppState: ObservableObject {
     @Published var warningBanner: String?
     @Published var errorBanner: String?
 
-    // Thread-safe atomic zoom factor read on videoDataQueue
     private let zoomLock = NSLock()
     private var atomicDigitalZoomFactor: Float = 1.0
 
@@ -208,6 +264,7 @@ final class AppState: ObservableObject {
     private var warningDismissTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
     private var hasBootstrapped = false
+    private var isRestoringSettings = false
     private var lastBackLens: CameraLens = .wide
 
     var isGCSVReady: Bool {
@@ -236,20 +293,159 @@ final class AppState: ObservableObject {
 
     init() {
         self.availableLenses = CameraEngine.discoverAvailableLenses()
+        self.savedLUTURLs = LUTParser.listSavedLUTURLs()
+        self.appleLog2CustomSlot = LogProfiles.loadAppleLog2Slot()
+        self.axisConfigRight = gyroEISController.axisConfig(forLandscapeLeft: false)
+        self.axisConfigLeft = gyroEISController.axisConfig(forLandscapeLeft: true)
+
+        restorePersistedSettings()
+
         if !availableLenses.contains(selectedLens), let first = availableLenses.first {
             selectedLens = first
         }
         self.targetFocalLengthMM = selectedLens.nativeFocalLengthMM
         self.lensCalibration = GCSVLogger.calibration(for: selectedLens)
-        self.axisConfigRight = gyroEISController.axisConfig(forLandscapeLeft: false)
-        self.axisConfigLeft = gyroEISController.axisConfig(forLandscapeLeft: true)
-        self.appleLog2CustomSlot = LogProfiles.loadAppleLog2Slot()
-        self.savedLUTURLs = LUTParser.listSavedLUTURLs()
+        self.gyroEISController.setLevel(gyroEISLevel)
+        self.audioManager.setGainTrimDB(audioGainTrimDB)
 
         wireSubsystems()
         observeDeviceMonitors()
+        observeAutoSaveSettings()
         syncPipelineRenderConfig()
         refreshClipAndStorageInfo()
+    }
+
+    // MARK: - Complete Settings Persistence (UserDefaults)
+
+    private func observeAutoSaveSettings() {
+        objectWillChange
+            .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.savePersistedSettings()
+            }
+            .store(in: &cancellables)
+    }
+
+    func savePersistedSettings() {
+        guard !isRestoringSettings else { return }
+        let snapshot = PersistedAppSettings(
+            selectedLensRaw: selectedLens.rawValue,
+            captureModeRaw: captureMode.rawValue,
+            useAlternateOpenGateSize: useAlternateOpenGateSize,
+            targetFPS: targetFPS,
+            selectedUnlockedFormatID: selectedUnlockedFormatID,
+            mirrorFrontPreview: mirrorFrontPreview,
+            isExposureManual: manualParams.isExposureManual,
+            iso: manualParams.iso,
+            shutterSeconds: manualParams.shutterSeconds,
+            lock180ShutterAngle: manualParams.lock180ShutterAngle,
+            exposureBiasEV: manualParams.exposureBiasEV,
+            slowShutterBackendRaw: manualParams.slowShutterBackend.rawValue,
+            isWBManual: manualParams.isWBManual,
+            wbKelvin: manualParams.wbKelvin,
+            wbTint: manualParams.wbTint,
+            isFocusManual: manualParams.isFocusManual,
+            focusLensPosition: manualParams.focusLensPosition,
+            shutterDisplayUnitRaw: shutterDisplayUnit.rawValue,
+            isoAutoLockOnRecord: isoAutoLockOnRecord,
+            awbAutoLockOnRecord: awbAutoLockOnRecord,
+            gyroEISLevelRaw: gyroEISLevel.rawValue,
+            nativeISPStabilizationRaw: nativeISPStabilization.rawValue,
+            gcsvModeRaw: gcsvMode.rawValue,
+            colorProfileRaw: colorProfile.rawValue,
+            colorMetadataRaw: colorMetadata.rawValue,
+            enableGammaAssist: enableGammaAssist,
+            lutModeRaw: lutMode.rawValue,
+            activeLUTFileName: activeLUT?.fileURL.lastPathComponent,
+            codecRaw: codec.rawValue,
+            containerRaw: container.rawValue,
+            bitrateMbps: bitrateMbps,
+            gopLengthRaw: gopLength.rawValue,
+            autoExportToPhotos: autoExportToPhotos,
+            audioGainTrimDB: audioGainTrimDB,
+            viewfinderResolutionRaw: viewfinderResolution.rawValue,
+            scopeTypeRaw: scopeType.rawValue,
+            enableZebra: enableZebra,
+            zebraThresholdPercent: zebraThresholdPercent,
+            enablePeaking: enablePeaking,
+            peakingColorRaw: peakingColor.rawValue,
+            enableFalseColor: enableFalseColor,
+            frameGuideRaw: frameGuide.rawValue,
+            recordPriorityThrottle: recordPriorityThrottle
+        )
+        if let data = try? JSONEncoder().encode(snapshot) {
+            UserDefaults.standard.set(data, forKey: Self.persistedSettingsKey)
+        }
+    }
+
+    private func restorePersistedSettings() {
+        guard let data = UserDefaults.standard.data(forKey: Self.persistedSettingsKey),
+              let saved = try? JSONDecoder().decode(PersistedAppSettings.self, from: data) else {
+            return
+        }
+        isRestoringSettings = true
+        defer { isRestoringSettings = false }
+
+        if let lens = CameraLens(rawValue: saved.selectedLensRaw) { selectedLens = lens }
+        if let mode = CaptureMode(rawValue: saved.captureModeRaw) { captureMode = mode }
+        useAlternateOpenGateSize = saved.useAlternateOpenGateSize
+        targetFPS = saved.targetFPS
+        selectedUnlockedFormatID = saved.selectedUnlockedFormatID
+        mirrorFrontPreview = saved.mirrorFrontPreview
+
+        manualParams.isExposureManual = saved.isExposureManual
+        manualParams.iso = saved.iso
+        manualParams.shutterSeconds = saved.shutterSeconds
+        manualParams.lock180ShutterAngle = saved.lock180ShutterAngle
+        manualParams.exposureBiasEV = saved.exposureBiasEV
+        if let backend = SlowShutterBackend(rawValue: saved.slowShutterBackendRaw) {
+            manualParams.slowShutterBackend = backend
+        }
+        manualParams.isWBManual = saved.isWBManual
+        manualParams.wbKelvin = saved.wbKelvin
+        manualParams.wbTint = saved.wbTint
+        manualParams.isFocusManual = saved.isFocusManual
+        manualParams.focusLensPosition = saved.focusLensPosition
+
+        if let unit = ShutterDisplayUnit(rawValue: saved.shutterDisplayUnitRaw) { shutterDisplayUnit = unit }
+        isoAutoLockOnRecord = saved.isoAutoLockOnRecord
+        awbAutoLockOnRecord = saved.awbAutoLockOnRecord
+
+        if let eis = GyroEISLevel(rawValue: saved.gyroEISLevelRaw) { gyroEISLevel = eis }
+        if let isp = NativeISPStabilizationMode(rawValue: saved.nativeISPStabilizationRaw) { nativeISPStabilization = isp }
+        if let gcsv = GCSVMode(rawValue: saved.gcsvModeRaw) { gcsvMode = gcsv }
+
+        if let cp = ColorProfileOption(rawValue: saved.colorProfileRaw) { colorProfile = cp }
+        if let cm = ColorMetadataTag(rawValue: saved.colorMetadataRaw) { colorMetadata = cm }
+        enableGammaAssist = saved.enableGammaAssist
+        if let lm = LUTApplicationMode(rawValue: saved.lutModeRaw) { lutMode = lm }
+
+        if let lutFileName = saved.activeLUTFileName,
+           let matchedURL = savedLUTURLs.first(where: { $0.lastPathComponent == lutFileName }),
+           let loaded = try? LUTParser.loadCube(from: matchedURL, device: metalPipeline.device) {
+            activeLUT = loaded
+        } else {
+            activeLUT = nil
+            if lutMode != .off { lutMode = .off }
+        }
+
+        if let c = VideoCodecOption(rawValue: saved.codecRaw) { codec = c }
+        if let ct = VideoContainerOption(rawValue: saved.containerRaw) { container = ct }
+        bitrateMbps = min(max(saved.bitrateMbps, 15.0), 150.0)
+        if let gop = GOPLengthOption(rawValue: saved.gopLengthRaw) { gopLength = gop }
+        autoExportToPhotos = saved.autoExportToPhotos
+
+        audioGainTrimDB = saved.audioGainTrimDB
+
+        if let vf = ViewfinderResolutionOption(rawValue: saved.viewfinderResolutionRaw) { viewfinderResolution = vf }
+        if let st = ScopeType(rawValue: saved.scopeTypeRaw) { scopeType = st }
+        enableZebra = saved.enableZebra
+        zebraThresholdPercent = saved.zebraThresholdPercent
+        enablePeaking = saved.enablePeaking
+        if let pc = FocusPeakingColor(rawValue: saved.peakingColorRaw) { peakingColor = pc }
+        enableFalseColor = saved.enableFalseColor
+        if let fg = FrameGuideOption(rawValue: saved.frameGuideRaw) { frameGuide = fg }
+        recordPriorityThrottle = saved.recordPriorityThrottle
     }
 
     // MARK: - Subsystem Wiring
@@ -261,7 +457,6 @@ final class AppState: ObservableObject {
         let gcsv = self.gcsvLogger
         let audio = self.audioManager
 
-        // Forward 100 Hz IMU samples directly to GCSVLogger (non-blocking)
         eis.onNewMotionSample = { sample in
             gcsv.appendMotionSample(sample)
         }
@@ -270,15 +465,14 @@ final class AppState: ObservableObject {
             gcsv.markFirstVideoFrame(ptsSeconds: ptsSeconds)
         }
 
-        cameraEngine.onVideoSampleBuffer = { [weak self] sampleBuffer, fov, intrinsics, isFront in
+        cameraEngine.onVideoSampleBuffer = { [weak self] sampleBuffer, hostPTSSeconds, fov, intrinsics, isFront in
             guard let self, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            let ptsSec = CMTimeGetSeconds(pts)
             let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
             let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
 
             let (homography, eisScale) = eis.homographyForFrame(
-                ptsSeconds: ptsSec,
+                ptsSeconds: hostPTSSeconds,
                 frameWidth: width,
                 frameHeight: height,
                 horizontalFOVDegrees: fov,
@@ -301,6 +495,7 @@ final class AppState: ObservableObject {
                 let appended = writer.appendVideo(
                     sourcePixelBuffer: pixelBuffer,
                     presentationTime: pts,
+                    hostTimeSeconds: hostPTSSeconds,
                     homography: homography,
                     eisScale: eisScale,
                     zoomScale: zoomFactor,
@@ -417,6 +612,7 @@ final class AppState: ObservableObject {
 
         permissionState = .authorized
         audioManager.configureSession(sampleRate: 48_000)
+        audioManager.setGainTrimDB(audioGainTrimDB)
         gyroEISController.setInterfaceOrientation(currentInterfaceOrientation())
         gyroEISController.startUpdates()
         startCameraSession()
@@ -435,7 +631,10 @@ final class AppState: ObservableObject {
                 gyroEISController.setInterfaceOrientation(orient)
             }
             refreshClipAndStorageInfo()
+        case .inactive:
+            savePersistedSettings()
         case .background:
+            savePersistedSettings()
             if isRecording { stopRecording() }
             cameraEngine.stopSession()
             gyroEISController.stopUpdates()
@@ -445,7 +644,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - Camera, Lenses & Focal Length mm Zoom
+    // MARK: - Camera, Lenses & Pure Digital Zoom
 
     private func startCameraSession() {
         isConfiguringCamera = true
@@ -527,7 +726,6 @@ final class AppState: ObservableObject {
             manualParams.isFocusManual = false
         }
 
-        // Clamp focal length mm to >= active lens native focal length
         if targetFocalLengthMM < snapshot.lens.nativeFocalLengthMM {
             targetFocalLengthMM = snapshot.lens.nativeFocalLengthMM
         }
@@ -539,19 +737,15 @@ final class AppState: ObservableObject {
         refreshClipAndStorageInfo()
     }
 
-    func selectLens(_ lens: CameraLens, preserveFocalLengthMM: Double? = nil) {
+    func selectLens(_ lens: CameraLens) {
         guard !isRecording, availableLenses.contains(lens) else { return }
         if lens == selectedLens {
-            if let mm = preserveFocalLengthMM {
-                setFocalLengthMM(mm)
-            } else {
-                setFocalLengthMM(lens.nativeFocalLengthMM)
-            }
+            resetDigitalZoomToNative()
             return
         }
         selectedLens = lens
         selectedUnlockedFormatID = nil
-        targetFocalLengthMM = preserveFocalLengthMM ?? lens.nativeFocalLengthMM
+        targetFocalLengthMM = lens.nativeFocalLengthMM
         syncDigitalZoomFactor()
         if !lens.supportsManualFocus {
             manualParams.isFocusManual = false
@@ -568,8 +762,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Pure digital zoom preset (35mm / 50mm / 85mm) on the currently active physical lens.
-    /// Never secretly swaps physical lenses — top-left LENS controls physical lenses exclusively.
     func selectDigitalZoomPreset(_ preset: FocalLengthPreset) {
         let minMM = selectedLens.nativeFocalLengthMM
         let maxMM = minMM * 4.0
@@ -634,7 +826,7 @@ final class AppState: ObservableObject {
         reconfigureCamera()
     }
 
-    // MARK: - Fast-Path Live Manual Controls (Separated to Prevent Cross-Stalls)
+    // MARK: - Fast-Path Live Manual Controls
 
     func updateExposure(_ update: (inout ManualControlParameters) -> Void) {
         update(&manualParams)
@@ -887,7 +1079,7 @@ final class AppState: ObservableObject {
         audioManager.setGainTrimDB(db)
     }
 
-    // MARK: - Recording Control (AWB Auto-Lock + Embedded CAMM + .gcsv)
+    // MARK: - Recording Control
 
     func toggleRecording() {
         if isRecording { stopRecording() } else { startRecording() }
@@ -923,13 +1115,11 @@ final class AppState: ObservableObject {
             cameraEngine.setRotationLocked(true)
             metalPipeline.resetTemporalHistory()
 
-            // Auto ISO / Exposure Lock on Record: freeze brightness cleanly during recording
             if isoAutoLockOnRecord && !manualParams.isExposureManual {
                 cameraEngine.lockExposureAtCurrentValues()
                 isExposureLockedForRecord = true
             }
 
-            // AWB Auto-Lock on Record: freeze current WB gains cleanly so color never shifts mid-clip
             if awbAutoLockOnRecord && !manualParams.isWBManual {
                 cameraEngine.lockWhiteBalanceAtCurrentGains()
                 isAWBLockedForRecord = true
@@ -1116,7 +1306,6 @@ final class AppState: ObservableObject {
         let sec = manualParams.isExposureManual ? manualParams.shutterSeconds : liveShutterSeconds
         guard sec > 0, sec.isFinite else { return "--" }
 
-        // Always show explicit fraction (e.g. 1/4, 1/8) when slow shutter is active
         if manualParams.isSlowShutterActive(baseFPS: targetFPS) {
             let denom = max(1, Int((1.0 / sec).rounded()))
             return "1/\(denom)"
