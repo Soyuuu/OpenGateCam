@@ -254,6 +254,41 @@ final class CameraEngine: NSObject {
         }
     }
 
+    /// Instantly locks Exposure (ISO + Shutter) at current live values (for Auto ISO Lock on Record).
+    func lockExposureAtCurrentValues() {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentVideoDevice else { return }
+            guard device.isExposureModeSupported(.custom) else { return }
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                let format = device.activeFormat
+                let clampedISO = min(max(device.iso, format.minISO), format.maxISO)
+                let curDur = device.exposureDuration
+                let minDur = format.minExposureDuration
+                let maxDur = format.maxExposureDuration
+                var clampedDur = curDur
+                if CMTimeCompare(clampedDur, minDur) < 0 { clampedDur = minDur }
+                if CMTimeCompare(clampedDur, maxDur) > 0 { clampedDur = maxDur }
+                device.setExposureModeCustom(duration: clampedDur, iso: clampedISO, completionHandler: nil)
+            } catch {}
+        }
+    }
+
+    func restoreAutoExposure(biasEV: Float) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentVideoDevice else { return }
+            guard device.isExposureModeSupported(.continuousAutoExposure) else { return }
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                device.exposureMode = .continuousAutoExposure
+                let clampedBias = min(max(biasEV, device.minExposureTargetBias), device.maxExposureTargetBias)
+                device.setExposureTargetBias(clampedBias, completionHandler: nil)
+            } catch {}
+        }
+    }
+
     func setPointOfInterest(_ normalizedPoint: CGPoint) {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.currentVideoDevice else { return }

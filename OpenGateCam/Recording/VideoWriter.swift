@@ -72,7 +72,6 @@ struct VideoWriterConfiguration {
     let gopLength: GOPLengthOption
     let targetFPS: Double
     let colorMetadata: ColorMetadataTag
-    let embedCAMMTrack: Bool
     let recommendedAudioSettings: [String: Any]?
 }
 
@@ -104,7 +103,7 @@ enum VideoWriterError: LocalizedError {
     }
 }
 
-// MARK: - VideoWriter (AVAssetWriter + 8/10-bit Metal Pool + Embedded CAMM Gyro Track)
+// MARK: - VideoWriter (Clean Apple-Standard AVAssetWriter + 8/10-bit Zero-Copy Metal Pool)
 
 final class VideoWriter {
     private let lock = NSLock()
@@ -113,8 +112,6 @@ final class VideoWriter {
     private var videoInput: AVAssetWriterInput?
     private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var audioInput: AVAssetWriterInput?
-    private var cammMetadataInput: AVAssetWriterInput?
-    private var cammFormatDescription: CMFormatDescription?
 
     private var activeClip: ClipDescriptor?
     private var is10BitSession: Bool = false
@@ -122,22 +119,13 @@ final class VideoWriter {
     private var hasStartedSession: Bool = false
     private var sessionStartPTS: CMTime = .invalid
     private var lastVideoPTS: CMTime = .invalid
-    private var lastMetaPTS: CMTime = .invalid
     private var writtenVideoFrames: Int = 0
-    private var isCAMMEmbeddedActive: Bool = false
 
     var onFirstVideoFramePTS: ((Double) -> Void)?
 
     var isRecording: Bool {
         lock.lock()
         let active = isWritingFlag
-        lock.unlock()
-        return active
-    }
-
-    var isEmbeddingCAMM: Bool {
-        lock.lock()
-        let active = isCAMMEmbeddedActive
         lock.unlock()
         return active
     }
@@ -215,7 +203,6 @@ final class VideoWriter {
         }
         writer.add(vInput)
 
-        // Zero-copy Metal-compatible IOSurface pixel buffer pool
         let poolPixelFormat: OSType = configuration.codec.is10Bit
             ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             : kCVPixelFormatType_32BGRA
@@ -232,7 +219,6 @@ final class VideoWriter {
             sourcePixelBufferAttributes: sourcePixelBufferAttributes
         )
 
-        // Audio input
         let audioSettings = configuration.recommendedAudioSettings ?? Self.fallbackAudioSettings()
         let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
         aInput.expectsMediaDataInRealTime = true
@@ -241,25 +227,6 @@ final class VideoWriter {
             self.audioInput = aInput
         } else {
             self.audioInput = nil
-        }
-
-        // Optional Embedded CAMM ('camm') Gyro/Accel Timed Metadata Track (Gyroflow / telemetry-parser compatible)
-        self.cammMetadataInput = nil
-        self.cammFormatDescription = nil
-        self.isCAMMEmbeddedActive = false
-        if configuration.embedCAMMTrack, let cammDesc = Self.makeCAMMFormatDescription() {
-            let mInput = AVAssetWriterInput(
-                mediaType: .metadata,
-                outputSettings: nil,
-                sourceFormatHint: cammDesc
-            )
-            mInput.expectsMediaDataInRealTime = true
-            if writer.canAdd(mInput) {
-                writer.add(mInput)
-                self.cammMetadataInput = mInput
-                self.cammFormatDescription = cammDesc
-                self.isCAMMEmbeddedActive = true
-            }
         }
 
         guard writer.startWriting() else {
@@ -274,7 +241,6 @@ final class VideoWriter {
         self.hasStartedSession = false
         self.sessionStartPTS = .invalid
         self.lastVideoPTS = .invalid
-        self.lastMetaPTS = .invalid
         self.writtenVideoFrames = 0
         self.isWritingFlag = true
     }
@@ -375,59 +341,6 @@ final class VideoWriter {
         aInput.append(sampleBuffer)
     }
 
-    // MARK: - Append Embedded CAMM IMU Packets (Type 2 Gyro + Type 3 Accel)
-
-    func appendCAMMMotionSample(_ sample: IMUMotionSample) {
-        lock.lock()
-        defer { lock.unlock() }
-
-        guard isWritingFlag,
-              hasStartedSession,
-              isCAMMEmbeddedActive,
-              let writer = assetWriter,
-              let mInput = cammMetadataInput,
-              let formatDesc = cammFormatDescription,
-              writer.status == .writing,
-              mInput.isReadyForMoreMediaData else {
-            return
-        }
-
-        let gyroPTS = CMTime(seconds: sample.timestamp, preferredTimescale: 1_000_000)
-        guard gyroPTS.isValid, CMTimeCompare(gyroPTS, sessionStartPTS) >= 0 else { return }
-        if lastMetaPTS.isValid && CMTimeCompare(gyroPTS, lastMetaPTS) <= 0 {
-            return
-        }
-
-        // CAMM Type 2: Gyroscope (rad/s)
-        let gx = Float(sample.rotationRate.x)
-        let gy = Float(sample.rotationRate.y)
-        let gz = Float(sample.rotationRate.z)
-        if let gyroBuf = Self.makeCAMMSampleBuffer(
-            type: 2, x: gx, y: gy, z: gz,
-            pts: gyroPTS,
-            formatDescription: formatDesc
-        ), mInput.isReadyForMoreMediaData {
-            if mInput.append(gyroBuf) {
-                lastMetaPTS = gyroPTS
-            }
-        }
-
-        // CAMM Type 3: Acceleration (m/s^2 -> g * 9.80665) with +100us offset for strictly monotonic PTS
-        let accelPTS = CMTimeAdd(gyroPTS, CMTime(value: 100, timescale: 1_000_000))
-        let ax = Float(sample.totalAcceleration.x * 9.80665)
-        let ay = Float(sample.totalAcceleration.y * 9.80665)
-        let az = Float(sample.totalAcceleration.z * 9.80665)
-        if let accelBuf = Self.makeCAMMSampleBuffer(
-            type: 3, x: ax, y: ay, z: az,
-            pts: accelPTS,
-            formatDescription: formatDesc
-        ), mInput.isReadyForMoreMediaData {
-            if mInput.append(accelBuf) {
-                lastMetaPTS = accelPTS
-            }
-        }
-    }
-
     // MARK: - Stop & Finalize
 
     func finish(completion: @escaping (Result<ClipDescriptor, Error>) -> Void) {
@@ -442,26 +355,20 @@ final class VideoWriter {
         let frameCount = writtenVideoFrames
         let vInput = videoInput
         let aInput = audioInput
-        let mInput = cammMetadataInput
 
         if writer.status == .writing {
             vInput?.markAsFinished()
             aInput?.markAsFinished()
-            mInput?.markAsFinished()
         }
 
         assetWriter = nil
         videoInput = nil
         pixelBufferAdaptor = nil
         audioInput = nil
-        cammMetadataInput = nil
-        cammFormatDescription = nil
         activeClip = nil
         hasStartedSession = false
-        isCAMMEmbeddedActive = false
         sessionStartPTS = .invalid
         lastVideoPTS = .invalid
-        lastMetaPTS = .invalid
         writtenVideoFrames = 0
         lock.unlock()
 
@@ -483,93 +390,6 @@ final class VideoWriter {
                 }
             }
         }
-    }
-
-    // MARK: - CAMM Binary Serialization Helpers
-
-    private static func makeCAMMFormatDescription() -> CMFormatDescription? {
-        // FourCC 'camm' = 0x63616D6D
-        let cammFourCC: FourCharCode = 0x63616D6D
-        var desc: CMFormatDescription?
-        let status = CMFormatDescriptionCreate(
-            allocator: kCFAllocatorDefault,
-            mediaType: kCMMediaType_Metadata,
-            mediaSubType: cammFourCC,
-            extensions: nil,
-            formatDescriptionOut: &desc
-        )
-        guard status == noErr else { return nil }
-        return desc
-    }
-
-    private static func makeCAMMSampleBuffer(
-        type packetType: UInt16,
-        x: Float,
-        y: Float,
-        z: Float,
-        pts: CMTime,
-        formatDescription: CMFormatDescription
-    ) -> CMSampleBuffer? {
-        // 16-byte Little-Endian CAMM payload: uint16 reserved(0), uint16 type, float32 x, float32 y, float32 z
-        var payload = Data(capacity: 16)
-        var reserved: UInt16 = 0
-        var typeLE = packetType.littleEndian
-        var xBits = x.bitPattern.littleEndian
-        var yBits = y.bitPattern.littleEndian
-        var zBits = z.bitPattern.littleEndian
-
-        withUnsafeBytes(of: &reserved) { payload.append(contentsOf: $0) }
-        withUnsafeBytes(of: &typeLE) { payload.append(contentsOf: $0) }
-        withUnsafeBytes(of: &xBits) { payload.append(contentsOf: $0) }
-        withUnsafeBytes(of: &yBits) { payload.append(contentsOf: $0) }
-        withUnsafeBytes(of: &zBits) { payload.append(contentsOf: $0) }
-
-        let byteCount = payload.count
-        var blockBuffer: CMBlockBuffer?
-        let createStatus = CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault,
-            memoryBlock: nil,
-            blockLength: byteCount,
-            blockAllocator: kCFAllocatorDefault,
-            customBlockSource: nil,
-            offsetToData: 0,
-            dataLength: byteCount,
-            flags: 0,
-            blockBufferOut: &blockBuffer
-        )
-        guard createStatus == kCMBlockBufferNoErr, let block = blockBuffer else { return nil }
-
-        let copyStatus = payload.withUnsafeBytes { rawPtr -> OSStatus in
-            guard let base = rawPtr.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
-            return CMBlockBufferReplaceDataBytes(
-                with: base,
-                blockBuffer: block,
-                offsetIntoDestination: 0,
-                dataLength: byteCount
-            )
-        }
-        guard copyStatus == kCMBlockBufferNoErr else { return nil }
-
-        var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 100),
-            presentationTimeStamp: pts,
-            decodeTimeStamp: .invalid
-        )
-        var sampleSize = byteCount
-        var sampleBuffer: CMSampleBuffer?
-        let sbStatus = CMSampleBufferCreateReady(
-            allocator: kCFAllocatorDefault,
-            dataBuffer: block,
-            formatDescription: formatDescription,
-            sampleCount: 1,
-            sampleTimingEntryCount: 1,
-            sampleTimingArray: &timing,
-            sampleSizeEntryCount: 1,
-            sampleSizeArray: &sampleSize,
-            sampleBufferOut: &sampleBuffer
-        )
-        guard sbStatus == noErr else { return nil }
-        return sampleBuffer
     }
 
     private static func fallbackAudioSettings() -> [String: Any] {

@@ -41,23 +41,14 @@ enum GyroEISLevel: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// Base smoothing alpha for small hand tremors (ramped up adaptively during fast pans to prevent lag).
-    var baseSmoothingAlpha: Float {
+    /// Tripod-like still-lock smoothing alpha when camera is held stationary.
+    /// All active levels lock micro hand tremors strongly; higher levels provide wider crop headroom.
+    var stillSmoothingAlpha: Float {
         switch self {
         case .off: return 1.0
-        case .light: return 0.32
-        case .medium: return 0.22
-        case .strong: return 0.14
-        }
-    }
-
-    /// Maximum allowed lag angle (radians) before adaptive catch-up accelerates.
-    var maxAdaptiveLagRad: Float {
-        switch self {
-        case .off: return 0.0
-        case .light: return 0.030  // ~1.7°
-        case .medium: return 0.050 // ~2.9°
-        case .strong: return 0.072 // ~4.1°
+        case .light: return 0.045
+        case .medium: return 0.038
+        case .strong: return 0.032
         }
     }
 
@@ -98,7 +89,7 @@ struct IMUMotionSample: Sendable {
     let totalAcceleration: SIMD3<Double>
 }
 
-// MARK: - GyroEISController (100 Hz CoreMotion + Adaptive Low-Latency SLERP + Homography)
+// MARK: - GyroEISController (100 Hz CoreMotion + Still-Lock + Zero-Lag Adaptive Pan)
 
 final class GyroEISController {
     private let motionManager = CMMotionManager()
@@ -117,6 +108,7 @@ final class GyroEISController {
     private var ringCount = 0
 
     private var smoothedQuaternion: simd_quatf?
+    private var smoothedAngularSpeed: Float = 0.0
     private var currentLevel: GyroEISLevel = .off
     private var isLandscapeLeft: Bool = false
 
@@ -159,6 +151,7 @@ final class GyroEISController {
         motionManager.stopDeviceMotionUpdates()
         lock.lock()
         smoothedQuaternion = nil
+        smoothedAngularSpeed = 0.0
         lock.unlock()
     }
 
@@ -170,6 +163,7 @@ final class GyroEISController {
         currentLevel = level
         if changed {
             smoothedQuaternion = nil
+            smoothedAngularSpeed = 0.0
         }
         lock.unlock()
     }
@@ -246,7 +240,7 @@ final class GyroEISController {
             .sorted { $0.timestamp < $1.timestamp }
     }
 
-    // MARK: - Frame-Synced Adaptive Homography (Zero Rubber-Band Lag)
+    // MARK: - Frame-Synced Still-Lock + Zero-Lag Adaptive Homography
 
     func homographyForFrame(
         ptsSeconds: Double,
@@ -263,22 +257,37 @@ final class GyroEISController {
             return (matrix_identity_float3x3, 1.0)
         }
 
-        let (qRaw, angularSpeed) = interpolateSampleLocked(at: ptsSeconds)
+        let (qRaw, instAngularSpeed) = interpolateSampleLocked(at: ptsSeconds)
         let axisCfg = isLandscapeLeft ? landscapeLeftAxis : landscapeRightAxis
+
+        // Smooth angular velocity over ~4 frames so micro jitter spikes don't break Still-Lock
+        smoothedAngularSpeed = smoothedAngularSpeed * 0.72 + instAngularSpeed * 0.28
+        let omega = smoothedAngularSpeed
+
+        // Exact pinhole border angular limits for current crop margin & FOV
+        let fovRad = max(20.0, min(130.0, horizontalFOVDegrees)) * (.pi / 180.0)
+        let tanHalfX = tan(fovRad * 0.5)
+        let aspect = Float(max(1, frameWidth)) / Float(max(1, frameHeight))
+        let tanHalfY = tanHalfX / max(aspect, 1.0)
+        let cropFrac = max(0.0, 1.0 - level.uvScale)
+
+        let maxYawRad = atan((cropFrac * tanHalfX) / (1.0 + level.uvScale * tanHalfX * tanHalfX)) * 0.94
+        let maxPitchRad = atan((cropFrac * tanHalfY) / (1.0 + level.uvScale * tanHalfY * tanHalfY)) * 0.94
+        let maxRollRad = cropFrac * 0.45
 
         let qSmooth: simd_quatf
         if let prev = smoothedQuaternion {
-            // Compute angular separation between smoothed path and raw camera pose
             let dotVal = min(1.0, abs(simd_dot(prev.vector, qRaw.vector)))
             let separationRad = 2.0 * acos(dotVal)
 
-            // Velocity-aware & lag-clamped adaptive alpha:
-            // - Micro handshake (low omega & small separation) -> strong stabilization (baseSmoothingAlpha)
-            // - Intentional pan/tilt (higher omega or approaching crop border) -> fast catch-up (no rubber-band delay!)
-            let speedFactor = min(1.0, max(0.0, (angularSpeed - 0.25) / 1.15))
-            let lagFactor = min(1.0, max(0.0, separationRad / max(level.maxAdaptiveLagRad, 0.01)))
-            let boost = max(speedFactor, lagFactor * lagFactor)
-            let effectiveAlpha = min(0.78, level.baseSmoothingAlpha + boost * (0.72 - level.baseSmoothingAlpha))
+            // Stage 1 — Still-Lock Zone: when angular speed < 0.22 rad/s (~12°/s), stay locked at ~0.035 alpha
+            // Stage 2 — Intentional Pan / Edge Catch-up: smoothly ramp alpha up to 0.65 so pans have zero delay!
+            let panRamp = smoothstep(edge0: 0.22, edge1: 1.15, x: omega)
+            let edgeLimit = max(0.012, min(maxYawRad, maxPitchRad) * 0.85)
+            let edgeRamp = smoothstep(edge0: edgeLimit * 0.65, edge1: edgeLimit * 1.15, x: separationRad)
+
+            let adaptiveBoost = max(panRamp, edgeRamp)
+            let effectiveAlpha = level.stillSmoothingAlpha + adaptiveBoost * (0.65 - level.stillSmoothingAlpha)
 
             qSmooth = simd_slerp(prev, qRaw, effectiveAlpha)
         } else {
@@ -298,13 +307,7 @@ final class GyroEISController {
         yaw *= axisCfg.yawSign * (isFrontCamera ? -1.0 : 1.0)
         roll *= axisCfg.rollSign * (isFrontCamera ? -1.0 : 1.0)
 
-        let fovRad = max(20.0, min(130.0, horizontalFOVDegrees)) * (.pi / 180.0)
-        let marginRatio = (1.0 - level.uvScale) * 0.5
-        let maxYawRad = atan(marginRatio * 1.65 * tan(fovRad * 0.5))
-        let aspect = Float(max(1, frameWidth)) / Float(max(1, frameHeight))
-        let maxPitchRad = maxYawRad / max(aspect, 1.0)
-        let maxRollRad = marginRatio * 0.85
-
+        // Soft-clamp angles inside exact safe border margin (no black corners)
         yaw = max(-maxYawRad, min(maxYawRad, yaw))
         pitch = max(-maxPitchRad, min(maxPitchRad, pitch))
         roll = max(-maxRollRad, min(maxRollRad, roll))
@@ -324,7 +327,7 @@ final class GyroEISController {
             cxNorm = k.columns.2.x / w
             cyNorm = k.columns.2.y / h
         } else {
-            let fPixels = (w * 0.5) / max(tan(fovRad * 0.5), 0.1)
+            let fPixels = (w * 0.5) / max(tanHalfX, 0.1)
             fxNorm = fPixels / w
             fyNorm = fPixels / h
             cxNorm = 0.5
@@ -346,7 +349,12 @@ final class GyroEISController {
         return (homography, level.uvScale)
     }
 
-    // MARK: - Interpolation & Math
+    // MARK: - Helpers
+
+    private func smoothstep(edge0: Float, edge1: Float, x: Float) -> Float {
+        let t = max(0.0, min(1.0, (x - edge0) / max(edge1 - edge0, 1e-5)))
+        return t * t * (3.0 - 2.0 * t)
+    }
 
     private func interpolateSampleLocked(at timestamp: Double) -> (simd_quatf, Float) {
         var before: IMUMotionSample?

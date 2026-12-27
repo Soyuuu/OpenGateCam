@@ -119,21 +119,21 @@ final class AppState: ObservableObject {
     @Published var isSessionRunning: Bool = false
     @Published var isConfiguringCamera: Bool = false
 
-    // MARK: - Manual Controls, Unified Slow Shutter & AWB Auto-Lock
+    // MARK: - Manual Controls, Unified Slow Shutter & Auto-Lock on Record
     @Published var manualParams = ManualControlParameters()
     @Published var shutterDisplayUnit: ShutterDisplayUnit = .angle
     @Published var isAEAFWBLocked: Bool = false
+    @Published var isoAutoLockOnRecord: Bool = true
+    @Published var isExposureLockedForRecord: Bool = false
     @Published var awbAutoLockOnRecord: Bool = true
     @Published var isAWBLockedForRecord: Bool = false
 
-    // MARK: - Stabilization, Embedded CAMM & Gyroflow GCSV
+    // MARK: - Stabilization & Gyroflow GCSV
     @Published var gyroEISLevel: GyroEISLevel = .off
     @Published var nativeISPStabilization: NativeISPStabilizationMode = .off
     @Published var supportedNativeStabilizations: [NativeISPStabilizationMode] = [.off]
-    @Published var embedCAMMInContainer: Bool = true
     @Published var gcsvMode: GCSVMode = .auto
     @Published var isGCSVRecordingActive: Bool = false
-    @Published var isCAMMRecordingActive: Bool = false
     @Published var lensCalibration: GCSVLensCalibration = .default
     @Published var axisConfigRight: AxisSignConfig = .defaultLandscapeRight
     @Published var axisConfigLeft: AxisSignConfig = .defaultLandscapeLeft
@@ -222,6 +222,10 @@ final class AppState: ObservableObject {
         manualParams.isSlowShutterActive(baseFPS: targetFPS)
     }
 
+    var isDigitalZoomActive: Bool {
+        currentDigitalZoomFactor > 1.02
+    }
+
     var effectiveFocalLengthLabel: String {
         "\(Int(targetFocalLengthMM.rounded()))mm"
     }
@@ -257,12 +261,9 @@ final class AppState: ObservableObject {
         let gcsv = self.gcsvLogger
         let audio = self.audioManager
 
-        // Forward 100 Hz IMU samples to both GCSVLogger and embedded CAMM track
+        // Forward 100 Hz IMU samples directly to GCSVLogger (non-blocking)
         eis.onNewMotionSample = { sample in
             gcsv.appendMotionSample(sample)
-            if writer.isEmbeddingCAMM {
-                writer.appendCAMMMotionSample(sample)
-            }
         }
 
         writer.onFirstVideoFramePTS = { ptsSeconds in
@@ -567,25 +568,20 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Selects a focal length preset (13mm / 26mm / 35mm / 50mm / 85mm).
-    /// When standby on back camera, auto-switches to the sharpest physical lens + exact GPU mm crop.
-    /// While recording, performs smooth zero-interruption digital zoom on the active lens!
-    func selectFocalLengthPreset(_ preset: FocalLengthPreset) {
-        if isRecording || selectedLens.isFront {
-            let clamped = max(selectedLens.nativeFocalLengthMM, min(selectedLens.nativeFocalLengthMM * 4.0, preset.focalMM))
-            setFocalLengthMM(clamped)
+    /// Pure digital zoom preset (35mm / 50mm / 85mm) on the currently active physical lens.
+    /// Never secretly swaps physical lenses — top-left LENS controls physical lenses exclusively.
+    func selectDigitalZoomPreset(_ preset: FocalLengthPreset) {
+        let minMM = selectedLens.nativeFocalLengthMM
+        let maxMM = minMM * 4.0
+        guard preset.focalMM >= minMM - 0.5 else {
+            showTemporaryWarning("Lensa aktif \(selectedLens.focalLengthLabel) sudah lebih zoom dari \(preset.label).")
             return
         }
+        setFocalLengthMM(min(maxMM, max(minMM, preset.focalMM)))
+    }
 
-        let desiredLens = preset.optimalBackLens
-        if availableLenses.contains(desiredLens) {
-            // For 50mm preset on 52mm telephoto: use clean 52mm optical (1.0x) unless user wants 1x crop
-            let resolvedMM = (preset == .mm50 && desiredLens == .telephoto) ? 52.0 : preset.focalMM
-            selectLens(desiredLens, preserveFocalLengthMM: resolvedMM)
-        } else {
-            let clamped = max(selectedLens.nativeFocalLengthMM, preset.focalMM)
-            setFocalLengthMM(clamped)
-        }
+    func resetDigitalZoomToNative() {
+        setFocalLengthMM(selectedLens.nativeFocalLengthMM)
     }
 
     func setFocalLengthMM(_ mm: Double) {
@@ -908,7 +904,6 @@ final class AppState: ObservableObject {
         )
 
         let shouldLogGCSV = gcsvMode.shouldRecord(liveEISActive: gyroEISLevel.isActive)
-        let shouldEmbedCAMM = embedCAMMInContainer && !gyroEISLevel.isActive
         let isLandscapeLeft = currentInterfaceOrientation() == .landscapeLeft
 
         let config = VideoWriterConfiguration(
@@ -921,13 +916,18 @@ final class AppState: ObservableObject {
             gopLength: gopLength,
             targetFPS: targetFPS,
             colorMetadata: colorMetadata,
-            embedCAMMTrack: shouldEmbedCAMM,
             recommendedAudioSettings: cameraEngine.recommendedAudioSettings(for: container.avFileType)
         )
 
         do {
             cameraEngine.setRotationLocked(true)
             metalPipeline.resetTemporalHistory()
+
+            // Auto ISO / Exposure Lock on Record: freeze brightness cleanly during recording
+            if isoAutoLockOnRecord && !manualParams.isExposureManual {
+                cameraEngine.lockExposureAtCurrentValues()
+                isExposureLockedForRecord = true
+            }
 
             // AWB Auto-Lock on Record: freeze current WB gains cleanly so color never shifts mid-clip
             if awbAutoLockOnRecord && !manualParams.isWBManual {
@@ -948,7 +948,6 @@ final class AppState: ObservableObject {
             try videoWriter.start(configuration: config)
             isRecording = true
             isGCSVRecordingActive = shouldLogGCSV
-            isCAMMRecordingActive = videoWriter.isEmbeddingCAMM
             droppedFrameCount = 0
             recordingDuration = 0
             recordingStartDate = Date()
@@ -957,6 +956,10 @@ final class AppState: ObservableObject {
             refreshClipAndStorageInfo()
         } catch {
             cameraEngine.setRotationLocked(false)
+            if isExposureLockedForRecord {
+                cameraEngine.restoreAutoExposure(biasEV: manualParams.exposureBiasEV)
+                isExposureLockedForRecord = false
+            }
             if isAWBLockedForRecord {
                 cameraEngine.restoreAutoWhiteBalance()
                 isAWBLockedForRecord = false
@@ -974,10 +977,13 @@ final class AppState: ObservableObject {
         stopRecordingTimer()
         isRecording = false
         let wasLoggingGCSV = isGCSVRecordingActive
-        let wasEmbeddingCAMM = isCAMMRecordingActive
         isGCSVRecordingActive = false
-        isCAMMRecordingActive = false
         let shouldExportPhotos = autoExportToPhotos
+
+        if isExposureLockedForRecord {
+            cameraEngine.restoreAutoExposure(biasEV: manualParams.exposureBiasEV)
+            isExposureLockedForRecord = false
+        }
 
         if isAWBLockedForRecord {
             cameraEngine.restoreAutoWhiteBalance()
@@ -1000,10 +1006,7 @@ final class AppState: ObservableObject {
 
             switch result {
             case .success(let clip):
-                var tags: [String] = []
-                if wasEmbeddingCAMM { tags.append("CAMM") }
-                if wasLoggingGCSV { tags.append(".gcsv") }
-                let suffix = tags.isEmpty ? "" : " [\(tags.joined(separator: " + "))]"
+                let suffix = wasLoggingGCSV ? " + .gcsv" : ""
                 self.showTemporaryStatus("Tersimpan: \(clip.fileName)\(suffix)")
                 if shouldExportPhotos {
                     Task {

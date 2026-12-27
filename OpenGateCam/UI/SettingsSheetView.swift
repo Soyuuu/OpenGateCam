@@ -198,9 +198,10 @@ struct SettingsSheetView: View {
                 Toggle("Auto-Export ke Photos", isOn: $appState.autoExportToPhotos)
             }
 
-            Section("Exposure, AWB & Camera Behavior") {
+            Section("Exposure, Auto-Lock & Camera Behavior") {
+                Toggle("Auto ISO Lock saat Record", isOn: $appState.isoAutoLockOnRecord)
                 Toggle("AWB Auto-Lock saat Record", isOn: $appState.awbAutoLockOnRecord)
-                Text("Saat mode AWB aktif, White Balance otomatis terkunci begitu tombol Record ditekan agar warna tidak bergeser di tengah klip.")
+                Text("Saat mode Auto ISO / AWB aktif, exposure & warna otomatis dikunci begitu tombol Record ditekan agar tidak berubah di tengah klip.")
                     .font(.caption)
                     .foregroundColor(.secondary)
 
@@ -257,7 +258,7 @@ struct SettingsSheetView: View {
 
     private var stabilizationTab: some View {
         Form {
-            Section("Live Adaptive Gyro-EIS (Low-Latency)") {
+            Section("Live Still-Lock Adaptive Gyro-EIS") {
                 Picker("Live Gyro-EIS", selection: Binding(
                     get: { appState.gyroEISLevel },
                     set: { appState.setGyroEISLevel($0) }
@@ -268,7 +269,7 @@ struct SettingsSheetView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Text("Velocity-aware adaptive SLERP: meredam getaran mikro kuat namun langsung mengikuti gerakan pan/tilt cepat tanpa delay karet.")
+                Text("Still-Lock aktif di semua level (5%/10%/15%) untuk mengunci getaran saat diam seperti tripod, lalu otomatis adaptif saat pan/tilt cepat tanpa delay.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -295,19 +296,17 @@ struct SettingsSheetView: View {
                 }
             }
 
-            Section("Embedded Gyro (`CAMM`) & Sidecar `.gcsv` v1.3") {
-                Toggle("Embed Gyro Track (CAMM) di dalam .mov", isOn: $appState.embedCAMMInContainer)
-                    .disabled(appState.isRecording)
-                Text("Menanamkan track gyro & accel (CAMM) langsung di dalam file .mov agar terbaca otomatis oleh Gyroflow tanpa file terpisah (otomatis nonaktif jika Live EIS aktif).")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-
+            Section("Sidecar Gyroflow `.gcsv` v1.3") {
                 Picker("Sidecar .gcsv Mode", selection: $appState.gcsvMode) {
                     ForEach(GCSVMode.allCases) { mode in
                         Text(mode.label).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
+
+                Text("Disimpan berdampingan (CLIP_XXXX.mov + CLIP_XXXX.gcsv) di Files app → OpenGateCam/Clips dengan orientasi Landscape Left/Right otomatis.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {

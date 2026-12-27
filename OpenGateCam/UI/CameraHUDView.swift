@@ -4,7 +4,8 @@ import UIKit
 // MARK: - Interactive Floating HUD Drawer Identifiers
 
 private enum ActiveHUDTray: Equatable {
-    case lensZoom
+    case lensReal
+    case digitalZoom
     case fps
     case shutter
     case iso
@@ -151,14 +152,15 @@ struct CameraHUDView: View {
 
     private var topBlackmagicBar: some View {
         HStack(alignment: .center, spacing: 6) {
-            // Left group: LENS (mm) | FPS | SHUTTER | IRIS
+            // Left group: REAL LENS | FPS | SHUTTER | IRIS
             HStack(spacing: 8) {
                 topParamButton(
                     label: appState.selectedLens.isFront ? "FRONT" : "LENS",
-                    value: appState.effectiveFocalLengthLabel,
-                    isSelected: activeTray == .lensZoom,
+                    value: appState.selectedLens.focalLengthLabel,
+                    isSelected: activeTray == .lensReal,
                     isLocked: false
-                ) { toggleTray(.lensZoom) }
+                ) { toggleTray(.lensReal) }
+                .disabled(appState.isRecording)
 
                 topParamButton(
                     label: "FPS",
@@ -203,7 +205,7 @@ struct CameraHUDView: View {
                     label: "ISO",
                     value: "\(Int((appState.manualParams.isExposureManual ? appState.manualParams.iso : appState.liveISO).rounded()))",
                     isSelected: activeTray == .iso,
-                    isLocked: appState.manualParams.isExposureManual
+                    isLocked: appState.manualParams.isExposureManual || appState.isExposureLockedForRecord
                 ) { toggleTray(.iso) }
 
                 topParamButton(
@@ -378,26 +380,13 @@ struct CameraHUDView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 3))
             }
 
-            // Embedded CAMM + GCSV Gyroflow Status Badge
-            if appState.embedCAMMInContainer && !appState.gyroEISLevel.isActive {
-                HStack(spacing: 3) {
-                    Circle()
-                        .fill(appState.isCAMMRecordingActive ? Color.red : Color.cyan)
-                        .frame(width: 5, height: 5)
-                    Text(appState.isCAMMRecordingActive ? "GYRO REC" : "GYRO INC")
-                        .font(.system(size: 8, weight: .bold, design: .monospaced))
-                        .foregroundColor(appState.isCAMMRecordingActive ? .red : .cyan)
-                }
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(Color.black.opacity(0.55))
-                .clipShape(RoundedRectangle(cornerRadius: 3))
-            } else if appState.isGCSVReady || appState.isGCSVRecordingActive {
+            // Sidecar .gcsv Gyroflow Status Badge
+            if appState.isGCSVReady || appState.isGCSVRecordingActive {
                 HStack(spacing: 3) {
                     Circle()
                         .fill(appState.isGCSVRecordingActive ? Color.red : Color.white)
                         .frame(width: 5, height: 5)
-                    Text(appState.isGCSVRecordingActive ? "GCSV REC" : "GCSV")
+                    Text(appState.isGCSVRecordingActive ? "GCSV REC" : "GCSV READY")
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
                         .foregroundColor(appState.isGCSVRecordingActive ? .red : .white)
                 }
@@ -419,26 +408,27 @@ struct CameraHUDView: View {
 
             Spacer()
 
-            // Quick Focal Length Presets (35mm / 50mm / 85mm) when on rear camera
-            if !appState.selectedLens.isFront {
+            // Dedicated Digital Zoom Button (separate from top-left Real Lens!)
+            Button {
+                toggleTray(.digitalZoom)
+            } label: {
                 HStack(spacing: 3) {
-                    ForEach([FocalLengthPreset.mm35, .mm50, .mm85]) { preset in
-                        let isSelected = abs(appState.targetFocalLengthMM - preset.focalMM) <= 2.5
-                        Button {
-                            appState.selectFocalLengthPreset(preset)
-                        } label: {
-                            Text(preset.label)
-                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                .foregroundColor(isSelected ? .black : .white.opacity(0.8))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(isSelected ? Color.orange : Color.black.opacity(0.55))
-                                .clipShape(RoundedRectangle(cornerRadius: 3))
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    Image(systemName: "plus.magnifyingglass")
+                        .font(.system(size: 8.5, weight: .bold))
+                    Text(appState.isDigitalZoomActive ? "ZOOM \(appState.effectiveFocalLengthLabel)" : "ZOOM 1x")
+                        .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
                 }
+                .foregroundColor(appState.isDigitalZoomActive || activeTray == .digitalZoom ? .black : .white)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(appState.isDigitalZoomActive || activeTray == .digitalZoom ? Color.orange : Color.black.opacity(0.6))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .stroke(Color.white.opacity(0.35), lineWidth: 0.7)
+                )
             }
+            .buttonStyle(.plain)
 
             Text("\(appState.codec.shortLabel) • \(Int(appState.bitrateMbps))M • \(appState.viewfinderResolution.shortLabel)")
                 .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
@@ -698,28 +688,47 @@ struct CameraHUDView: View {
     private func floatingControlTray(for tray: ActiveHUDTray) -> some View {
         VStack(spacing: 6) {
             switch tray {
-            case .lensZoom:
-                // Row 1: Focal Length Presets (13mm / 26mm / 35mm / 50mm / 85mm) + Front Camera
+            case .lensReal:
+                // Real Physical Lenses ONLY (13mm 0.5x / 26mm 1x / 52mm 2x / Front 23mm)
                 HStack(spacing: 6) {
-                    ForEach(FocalLengthPreset.allCases) { preset in
-                        let selected = !appState.selectedLens.isFront &&
-                            abs(appState.targetFocalLengthMM - preset.focalMM) <= 2.5
-                        trayChip(title: preset.label, isSelected: selected) {
-                            appState.selectFocalLengthPreset(preset)
+                    ForEach(appState.availableLenses) { lens in
+                        trayChip(
+                            title: lens.isFront ? "FRONT (\(lens.focalLengthLabel))" : "\(lens.focalLengthLabel) (\(lens.label))",
+                            isSelected: appState.selectedLens == lens
+                        ) {
+                            appState.selectLens(lens)
                         }
-                    }
-                    if appState.availableLenses.contains(.front) {
-                        trayChip(title: "FRONT", isSelected: appState.selectedLens.isFront) {
-                            appState.selectLens(.front)
-                        }
-                        .disabled(appState.isRecording)
                     }
                     Spacer(minLength: 4)
                     closeTrayButton
                 }
-                // Row 2: Fine mm Digital Zoom Slider
+
+            case .digitalZoom:
+                // Dedicated Pure Digital Zoom Tray (1x Native, 35mm, 50mm, 85mm + smooth mm slider)
+                HStack(spacing: 6) {
+                    trayChip(
+                        title: "1x (\(appState.selectedLens.focalLengthLabel))",
+                        isSelected: !appState.isDigitalZoomActive
+                    ) {
+                        appState.resetDigitalZoomToNative()
+                    }
+
+                    ForEach([FocalLengthPreset.mm35, .mm50, .mm85]) { preset in
+                        let enabled = preset.focalMM >= appState.selectedLens.nativeFocalLengthMM - 0.5
+                        let selected = appState.isDigitalZoomActive && abs(appState.targetFocalLengthMM - preset.focalMM) <= 2.0
+                        trayChip(title: preset.label, isSelected: selected) {
+                            appState.selectDigitalZoomPreset(preset)
+                        }
+                        .opacity(enabled ? 1.0 : 0.35)
+                        .disabled(!enabled)
+                    }
+
+                    Spacer(minLength: 4)
+                    closeTrayButton
+                }
+
                 HStack(spacing: 8) {
-                    Text("ZOOM")
+                    Text("DIGITAL")
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                         .foregroundColor(.white.opacity(0.65))
                     Slider(
@@ -807,11 +816,16 @@ struct CameraHUDView: View {
                 }
 
             case .iso:
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     trayChip(
                         title: appState.manualParams.isExposureManual ? "MANUAL" : "AUTO",
                         isSelected: appState.manualParams.isExposureManual
                     ) { appState.toggleExposureManual() }
+
+                    trayChip(
+                        title: appState.isoAutoLockOnRecord ? "REC LOCK ON" : "REC LOCK OFF",
+                        isSelected: appState.isoAutoLockOnRecord
+                    ) { appState.isoAutoLockOnRecord.toggle() }
 
                     Slider(
                         value: Binding(
@@ -830,7 +844,7 @@ struct CameraHUDView: View {
                     Text("ISO \(Int((appState.manualParams.isExposureManual ? appState.manualParams.iso : appState.liveISO).rounded()))")
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundColor(.orange)
-                        .frame(minWidth: 64, alignment: .trailing)
+                        .frame(minWidth: 62, alignment: .trailing)
 
                     closeTrayButton
                 }
