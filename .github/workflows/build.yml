@@ -34,6 +34,28 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build
 
+      - name: Verify & Guarantee AppIcon in Bundle
+        run: |
+          APP="build/Build/Products/Release-iphoneos/OpenGateCam.app"
+          echo "=== Bundle contents ==="
+          ls -la "$APP"
+          if [ ! -f "$APP/AppIcon60x60@2x.png" ]; then
+            cp OpenGateCam/Assets.xcassets/AppIcon.appiconset/AppIcon-120.png "$APP/AppIcon60x60@2x.png"
+          fi
+          if [ ! -f "$APP/AppIcon60x60@3x.png" ]; then
+            cp OpenGateCam/Assets.xcassets/AppIcon.appiconset/AppIcon-180.png "$APP/AppIcon60x60@3x.png"
+          fi
+          if ! /usr/libexec/PlistBuddy -c "Print :CFBundleIcons:CFBundlePrimaryIcon" "$APP/Info.plist" >/dev/null 2>&1; then
+            echo "Injecting CFBundleIcons fallback into Info.plist..."
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons dict" "$APP/Info.plist" || true
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon dict" "$APP/Info.plist" || true
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName string AppIcon" "$APP/Info.plist" || true
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles array" "$APP/Info.plist" || true
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon60x60" "$APP/Info.plist" || true
+          fi
+          echo "=== Info.plist CFBundleIcons ==="
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" "$APP/Info.plist"
+
       - name: Package IPA
         run: |
           mkdir -p Payload
