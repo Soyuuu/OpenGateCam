@@ -70,6 +70,8 @@ struct VideoFileMetadata: Sendable {
     let lensDetail: String
     let exposureSummary: String
     let fullComment: String
+    let embeddedMetaLUTJSON: String?
+    let embeddedLUT33Zlib: Data?
 }
 
 // MARK: - Writer Configuration
@@ -437,8 +439,8 @@ final class VideoWriter {
         }
 
         let isoDate = ISO8601DateFormatter().string(from: Date())
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "8"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "9"
         let softwareStr = "OpenGateCam v\(ver) (\(build)) | \(meta.codecDetail) | \(meta.gammaDetail)"
         let artistStr = "Apple iPhone 11 Pro (\(meta.lensDetail))"
         let albumStr = "\(meta.gammaDetail) • \(meta.colorSpaceDetail)"
@@ -469,6 +471,24 @@ final class VideoWriter {
                 makeQTMetadata(.quickTimeMetadataModel, value: "iPhone 11 Pro"),
                 makeQTMetadata(.quickTimeMetadataCreationDate, value: isoDate)
             ])
+
+            // 3. Optional Embedded Meta-LUT & Display LUT x33 (mcpro24fps-style non-destructive LUT container atoms)
+            if let metaJSON = meta.embeddedMetaLUTJSON {
+                let metaItem = AVMutableMetadataItem()
+                metaItem.keySpace = .quickTimeMetadata
+                metaItem.key = EmbeddedMetaLUTPayload.metadataKeyMetaLUT as NSString
+                metaItem.value = metaJSON as NSString
+                metaItem.dataType = kCMMetadataBaseDataType_UTF8 as String
+                items.append(metaItem)
+            }
+            if let lutZlib = meta.embeddedLUT33Zlib {
+                let lutItem = AVMutableMetadataItem()
+                lutItem.keySpace = .quickTimeMetadata
+                lutItem.key = EmbeddedMetaLUTPayload.metadataKeyLUT33Zlib as NSString
+                lutItem.value = lutZlib as NSData
+                lutItem.dataType = kCMMetadataBaseDataType_RawData as String
+                items.append(lutItem)
+            }
         } else {
             // MP4 iTunes atoms (©nam -> Title, desc -> Subtitle, ©cmt -> Comments, ©ART -> Contributing artists, ©alb -> Album, ©too -> Encoder)
             items.append(contentsOf: [

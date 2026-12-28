@@ -19,6 +19,7 @@ struct CameraConfigurationSnapshot: Sendable {
     let activeNativeStabilization: NativeISPStabilizationMode
     let supportedNativeStabilizations: [NativeISPStabilizationMode]
     let isOpenGate4by3: Bool
+    let supportsTorch: Bool
     let bounds: DeviceControlBounds
 }
 
@@ -81,6 +82,7 @@ final class CameraEngine: NSObject {
     private var currentLensIsFront: Bool = false
     private var currentBaseFPS: Double = 24.0
     private var currentManualParams = ManualControlParameters()
+    private var currentTorchLevel: Float = 0.0
     private var activeHorizontalFOV: Float = 66.0
 
     private var lastTelemetryTime: CFTimeInterval = 0
@@ -220,6 +222,33 @@ final class CameraEngine: NSObject {
                 defer { device.unlockForConfiguration() }
                 _ = ManualControls.applyAll(params, baseFPS: baseFPS, to: device)
             } catch {}
+        }
+    }
+
+    /// Sets continuous LED flash/torch intensity (`0.0` = Off, `0.01...1.0` = 1%–100%).
+    func setTorchLevel(_ level: Float) {
+        let clamped = min(max(level, 0.0), 1.0)
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.currentTorchLevel = clamped
+            guard let device = self.currentVideoDevice, device.hasTorch else { return }
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                Self.applyTorchLevelLocked(clamped, to: device)
+            } catch {}
+        }
+    }
+
+    private static func applyTorchLevelLocked(_ level: Float, to device: AVCaptureDevice) {
+        guard device.hasTorch else { return }
+        if level <= 0.005 {
+            if device.isTorchModeSupported(.off) {
+                device.torchMode = .off
+            }
+        } else if device.isTorchAvailable && device.isTorchModeSupported(.on) {
+            let safeLevel = min(max(level, 0.01), 1.0)
+            try? device.setTorchModeOn(level: safeLevel)
         }
     }
 
@@ -580,6 +609,11 @@ final class CameraEngine: NSObject {
             }
 
             actualFPS = ManualControls.applyAll(manualParams, baseFPS: targetFPS, to: device)
+            if device.hasTorch && !lens.isFront {
+                Self.applyTorchLevelLocked(currentTorchLevel, to: device)
+            } else {
+                currentTorchLevel = 0.0
+            }
             bounds = DeviceControlBounds.from(device: device)
             activeHorizontalFOV = chosenPair.format.videoFieldOfView
         } catch {
@@ -629,6 +663,7 @@ final class CameraEngine: NSObject {
             activeNativeStabilization: resolvedNativeStab,
             supportedNativeStabilizations: chosenPair.option.supportedNativeStabilizations,
             isOpenGate4by3: chosenPair.option.isOpenGate4by3,
+            supportsTorch: device.hasTorch && !lens.isFront,
             bounds: bounds
         )
     }

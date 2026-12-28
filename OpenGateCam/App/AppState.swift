@@ -124,6 +124,7 @@ private struct PersistedAppSettings: Codable {
     var colorProfileRaw: String
     var colorMetadataRaw: String
     var enableGammaAssist: Bool
+    var embedLUTModeRaw: String?
     var lutModeRaw: String
     var activeLUTFileName: String?
 
@@ -206,14 +207,21 @@ final class AppState: ObservableObject {
     @Published var axisConfigRight: AxisSignConfig = .defaultLandscapeRight
     @Published var axisConfigLeft: AxisSignConfig = .defaultLandscapeLeft
 
-    // MARK: - Color Pipeline, Apple Log 2, Gamma Display Assist & 3D LUT
+    // MARK: - Color Pipeline, Apple Log 2, Gamma Display Assist, Embed LUT & 3D LUT
     @Published var colorProfile: ColorProfileOption = .rec709
     @Published var colorMetadata: ColorMetadataTag = .displayP3
     @Published var enableGammaAssist: Bool = true
+    @Published var embedLUTMode: EmbedLUTMode = .editableMetaLUTOnly
     @Published var appleLog2CustomSlot: LogProfileConstants?
     @Published var lutMode: LUTApplicationMode = .off
     @Published var savedLUTURLs: [URL] = []
     @Published var activeLUT: LoadedLUT?
+
+    // MARK: - Continuous LED Flash / Torch (0–100%)
+    @Published var torchLevel: Double = 0.0
+    @Published var supportsTorch: Bool = true
+    private var lastNonZeroTorchLevel: Double = 0.5
+    private var pendingCubeTextForRecording: String?
 
     // MARK: - Codec, Container & Bitrate
     @Published var codec: VideoCodecOption = .hevc8Bit
@@ -393,6 +401,7 @@ final class AppState: ObservableObject {
             colorProfileRaw: colorProfile.rawValue,
             colorMetadataRaw: colorMetadata.rawValue,
             enableGammaAssist: enableGammaAssist,
+            embedLUTModeRaw: embedLUTMode.rawValue,
             lutModeRaw: lutMode.rawValue,
             activeLUTFileName: activeLUT?.fileURL.lastPathComponent,
             codecRaw: codec.rawValue,
@@ -474,6 +483,9 @@ final class AppState: ObservableObject {
         if let cp = ColorProfileOption(rawValue: saved.colorProfileRaw) { colorProfile = cp }
         if let cm = ColorMetadataTag(rawValue: saved.colorMetadataRaw) { colorMetadata = cm }
         enableGammaAssist = saved.enableGammaAssist
+        if let rawEmbed = saved.embedLUTModeRaw, let parsedEmbed = EmbedLUTMode(rawValue: rawEmbed) {
+            embedLUTMode = parsedEmbed
+        }
         if let lm = LUTApplicationMode(rawValue: saved.lutModeRaw) { lutMode = lm }
 
         if let lutFileName = saved.activeLUTFileName,
@@ -746,6 +758,10 @@ final class AppState: ObservableObject {
         case .background:
             savePersistedSettings()
             if isRecording { stopRecording() }
+            if torchLevel > 0.0 {
+                torchLevel = 0.0
+                cameraEngine.setTorchLevel(0.0)
+            }
             cameraEngine.stopSession()
             gyroEISController.stopUpdates()
             UIApplication.shared.isIdleTimerDisabled = false
@@ -830,6 +846,10 @@ final class AppState: ObservableObject {
         nativeISPStabilization = snapshot.activeNativeStabilization
         supportedNativeStabilizations = snapshot.supportedNativeStabilizations
         isOpenGateActive = snapshot.isOpenGate4by3
+        supportsTorch = snapshot.supportsTorch
+        if !snapshot.supportsTorch {
+            torchLevel = 0.0
+        }
         deviceBounds = snapshot.bounds
 
         if !snapshot.bounds.supportsManualFocus && manualParams.isFocusManual {
@@ -1204,6 +1224,31 @@ final class AppState: ObservableObject {
         cameraEngine.applyAllManualControls(manualParams, baseFPS: targetFPS)
     }
 
+    // MARK: - LED Flash / Torch Continuous Control (0–100%)
+
+    func setTorchLevel(_ level: Double) {
+        guard supportsTorch else {
+            torchLevel = 0.0
+            cameraEngine.setTorchLevel(0.0)
+            return
+        }
+        let clamped = min(max(level, 0.0), 1.0)
+        torchLevel = clamped
+        if clamped > 0.01 {
+            lastNonZeroTorchLevel = clamped
+        }
+        cameraEngine.setTorchLevel(Float(clamped))
+    }
+
+    func toggleTorchQuick() {
+        guard supportsTorch else { return }
+        if torchLevel > 0.005 {
+            setTorchLevel(0.0)
+        } else {
+            setTorchLevel(max(lastNonZeroTorchLevel, 0.25))
+        }
+    }
+
     // MARK: - Stabilization & GCSV
 
     func setGyroEISLevel(_ level: GyroEISLevel) {
@@ -1401,11 +1446,12 @@ final class AppState: ObservableObject {
         let shouldLogGCSV = gcsvMode.shouldRecord(liveEISActive: gyroEISLevel.isActive)
         let isLandscapeLeft = currentInterfaceOrientation() == .landscapeLeft
 
-        let fileMeta = buildVideoFileMetadata(
+        let (fileMeta, generatedCubeText) = buildVideoFileMetadata(
             clip: clip,
             outputDimensions: outDims,
             willLogGCSV: shouldLogGCSV
         )
+        pendingCubeTextForRecording = generatedCubeText
 
         let config = VideoWriterConfiguration(
             clip: clip,
@@ -1465,6 +1511,7 @@ final class AppState: ObservableObject {
                 isAWBLockedForRecord = false
             }
             if shouldLogGCSV { gcsvLogger.finishSessionWithPostRoll() }
+            pendingCubeTextForRecording = nil
             clipStore.removeEmptyClipIfNeeded(at: clip.videoURL)
             errorBanner = error.localizedDescription
             refreshClipAndStorageInfo()
@@ -1479,6 +1526,8 @@ final class AppState: ObservableObject {
         let wasLoggingGCSV = isGCSVRecordingActive
         isGCSVRecordingActive = false
         let shouldExportPhotos = autoExportToPhotos
+        let cubeTextToSave = pendingCubeTextForRecording
+        pendingCubeTextForRecording = nil
 
         if isExposureLockedForRecord {
             cameraEngine.restoreAutoExposure(biasEV: manualParams.exposureBiasEV)
@@ -1506,8 +1555,17 @@ final class AppState: ObservableObject {
 
             switch result {
             case .success(let clip):
-                let suffix = wasLoggingGCSV ? " + .gcsv" : ""
-                self.showTemporaryStatus("Tersimpan: \(clip.fileName)\(suffix)")
+                var savedCube = false
+                if let cubeText = cubeTextToSave {
+                    do {
+                        try cubeText.write(to: clip.sidecarCubeURL, atomically: true, encoding: .utf8)
+                        savedCube = true
+                        self.refreshMediaLibrary()
+                    } catch {}
+                }
+                let gcsvSuffix = wasLoggingGCSV ? " + .gcsv" : ""
+                let cubeSuffix = savedCube ? " + .cube" : ""
+                self.showTemporaryStatus("Tersimpan: \(clip.fileName)\(gcsvSuffix)\(cubeSuffix)")
                 if shouldExportPhotos {
                     Task {
                         let exportResult = await self.clipStore.exportToPhotos(videoURL: clip.videoURL)
@@ -1548,7 +1606,7 @@ final class AppState: ObservableObject {
         clip: ClipDescriptor,
         outputDimensions: CMVideoDimensions,
         willLogGCSV: Bool
-    ) -> VideoFileMetadata {
+    ) -> (VideoFileMetadata, String?) {
         let codecDetail = "\(codec.label) \(Int(bitrateMbps)) Mbps GOP \(gopLength.rawValue)"
         let colorSpaceDetail: String
         let gammaDetail: String
@@ -1571,18 +1629,71 @@ final class AppState: ObservableObject {
         let lutDesc = (lutMode == .burnIn && activeLUT != nil) ? "Burn-In (\(activeLUT!.title))" : "Clean"
         let fpsStr = abs(targetFPS.rounded() - targetFPS) < 0.05 ? "\(Int(targetFPS.rounded()))" : String(format: "%.2f", targetFPS)
 
-        let exposureSummary = "\(outputDimensions.width)x\(outputDimensions.height) @ \(fpsStr)fps | ISO \(curISO) | Shutter \(formattedShutterReadout) | WB \(curWB)K Tint \(curTint)"
-        let fullComment = "Codec: \(codecDetail) | Color Space: \(colorSpaceDetail) | Gamma: \(gammaDetail) | LUT: \(lutDesc) | Lens: \(lensDetail) | \(exposureSummary) | EIS: \(gyroEISLevel.label) | GCSV: \(willLogGCSV ? "Yes" : "No") | Mic: \(activeAudioInputName)"
+        // Optional Non-Destructive Meta-LUT & Display LUT x33 Embedding (mcpro24fps-style)
+        var metaLUTJSON: String?
+        var lut33Zlib: Data?
+        var generatedCubeText: String?
 
-        return VideoFileMetadata(
+        let shouldEmbedLUT = embedLUTMode != .off &&
+            lutMode != .burnIn &&
+            (colorProfile.usesSoftwareLog || (lutMode == .previewOnly && activeLUT != nil))
+
+        if shouldEmbedLUT {
+            let logConst = LogProfiles.activeConstants(for: colorProfile)
+            let payload = EmbeddedMetaLUTPayload(
+                version: 1,
+                mode: embedLUTMode.rawValue,
+                colorProfile: colorProfile.rawValue,
+                colorProfileLabel: colorProfile.shortLabel,
+                logConstants: logConst,
+                gammaAssistEnabled: enableGammaAssist,
+                activeLUTFileName: (lutMode == .previewOnly) ? activeLUT?.fileURL.lastPathComponent : nil,
+                activeLUTTitle: (lutMode == .previewOnly) ? activeLUT?.title : nil,
+                wbKelvin: Float(curWB),
+                wbTint: Float(curTint),
+                iso: Float(curISO),
+                createdAtISO: ISO8601DateFormatter().string(from: Date())
+            )
+            if let encoded = try? JSONEncoder().encode(payload),
+               let jsonString = String(data: encoded, encoding: .utf8) {
+                metaLUTJSON = jsonString
+            }
+
+            if embedLUTMode == .displayLUT33 {
+                let cubeTitle: String
+                if lutMode == .previewOnly, let lut = activeLUT {
+                    cubeTitle = "\(clip.baseName)_\(lut.title)"
+                    generatedCubeText = LUTParser.normalizeCubeFileTo33Text(url: lut.fileURL, title: cubeTitle)
+                } else {
+                    cubeTitle = "\(clip.baseName)_\(colorProfile.shortLabel)_to_Rec709"
+                    generatedCubeText = LogProfiles.generateGammaAssistCube33Text(
+                        profile: colorProfile,
+                        constants: logConst,
+                        title: cubeTitle
+                    )
+                }
+                if let cubeText = generatedCubeText {
+                    lut33Zlib = LUTParser.compressUTF8(cubeText)
+                }
+            }
+        }
+
+        let embedLabel = shouldEmbedLUT ? embedLUTMode.shortLabel : "Off"
+        let exposureSummary = "\(outputDimensions.width)x\(outputDimensions.height) @ \(fpsStr)fps | ISO \(curISO) | Shutter \(formattedShutterReadout) | WB \(curWB)K Tint \(curTint)"
+        let fullComment = "Codec: \(codecDetail) | Color Space: \(colorSpaceDetail) | Gamma: \(gammaDetail) | LUT: \(lutDesc) | EmbedLUT: \(embedLabel) | Lens: \(lensDetail) | \(exposureSummary) | EIS: \(gyroEISLevel.label) | GCSV: \(willLogGCSV ? "Yes" : "No") | Mic: \(activeAudioInputName)"
+
+        let meta = VideoFileMetadata(
             title: "\(clip.baseName) — \(captureMode.displayTitle)",
             codecDetail: codecDetail,
             colorSpaceDetail: colorSpaceDetail,
             gammaDetail: gammaDetail,
             lensDetail: lensDetail,
             exposureSummary: exposureSummary,
-            fullComment: fullComment
+            fullComment: fullComment,
+            embeddedMetaLUTJSON: metaLUTJSON,
+            embeddedLUT33Zlib: lut33Zlib
         )
+        return (meta, generatedCubeText)
     }
 
     private func startRecordingTimer() {
@@ -1676,11 +1787,11 @@ final class AppState: ObservableObject {
     }
 
     static var appShortVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0"
     }
 
     static var appBuildNumber: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "8"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "9"
     }
 
     static var appVersionDisplay: String {

@@ -418,6 +418,17 @@ struct SettingsSheetView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
 
+                Picker("Embed LUT (Metadata / Player)", selection: $appState.embedLUTMode) {
+                    ForEach(EmbedLUTMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .disabled(appState.isRecording)
+
+                Text("Non-destruktif (seperti mcpro24fps): file video tetap Log murni di DaVinci Resolve. 'Editable Meta-LUT Only' menanam resep kurva Log di metadata; 'Display LUT x33' menanam 3D LUT 33³ + sidecar .cube untuk preview Rec.709 di Media Player & ekspor cepat ke Resolve.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
                 Picker("Video Metadata Tag", selection: Binding(
                     get: { appState.colorMetadata },
                     set: {

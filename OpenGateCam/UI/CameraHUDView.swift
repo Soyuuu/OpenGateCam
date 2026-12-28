@@ -15,6 +15,7 @@ private enum ActiveRightPanel: Equatable {
     case exposureEV
     case assistGuides
     case audioQuick
+    case lutMenu
 }
 
 // MARK: - Blackmagic Camera-Style Landscape HUD (Right-Docked Parameter Panels)
@@ -395,9 +396,9 @@ struct CameraHUDView: View {
             .clipShape(RoundedRectangle(cornerRadius: 3))
             .overlay(RoundedRectangle(cornerRadius: 3).stroke(appState.thermalLevel.color.opacity(0.55), lineWidth: 0.7))
 
-            // LUT Badge
+            // LUT Badge (opens right-side LUT & Gamma Assist panel)
             Button {
-                appState.toggleLUTQuick()
+                togglePanel(.lutMenu)
             } label: {
                 Text(appState.lutMode == .burnIn ? "LUT BURN" : "LUT")
                     .font(.system(size: 8, weight: .bold, design: .monospaced))
@@ -407,6 +408,26 @@ struct CameraHUDView: View {
                     .background(appState.lutMode != .off ? Color.white : Color.black.opacity(0.5))
                     .clipShape(RoundedRectangle(cornerRadius: 3))
                     .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.white.opacity(0.5), lineWidth: 0.7))
+            }
+
+            // Flash / Torch Intensity Badge
+            if appState.torchLevel > 0.005 {
+                Button {
+                    togglePanel(.exposureEV)
+                } label: {
+                    HStack(spacing: 2.5) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 8, weight: .bold))
+                        Text("\(Int((appState.torchLevel * 100.0).rounded()))%")
+                            .font(.system(size: 8, weight: .heavy, design: .monospaced))
+                    }
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.yellow)
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
+                .buttonStyle(.plain)
             }
 
             // Gamma Display Assist Badge
@@ -550,6 +571,8 @@ struct CameraHUDView: View {
                 assistGuidesRightPanel
             case .audioQuick:
                 audioQuickRightPanel
+            case .lutMenu:
+                lutRightPanel
             }
         }
         .padding(.vertical, 8)
@@ -1132,30 +1155,88 @@ struct CameraHUDView: View {
         }
     }
 
-    // MARK: Panel 9 — Exposure EV Bias + AE/AF/WB Lock on Right Side
+    // MARK: Panel 9 — Exposure EV Bias + Flash/Torch 0–100% Slider + AE/AF Lock on Right Side
 
     private var exposureEVRightPanel: some View {
-        VStack(spacing: 8) {
-            VerticalBlackmagicDial(
-                value: Binding(
-                    get: { Double(appState.manualParams.exposureBiasEV) },
-                    set: { val in
-                        appState.updateExposure { p in
-                            p.isExposureManual = false
-                            p.exposureBiasEV = Float((val * 4.0).rounded() / 4.0)
-                        }
-                    }
-                ),
-                range: -2.0...2.0,
-                displayText: String(format: "%+.1f EV", appState.manualParams.exposureBiasEV),
-                accentColor: bmBlue
-            )
+        let torchPercent = Int((appState.torchLevel * 100.0).rounded())
 
-            panelChip(
-                title: "AE/AF LOCK",
-                isSelected: appState.isAEAFWBLocked,
-                activeColor: .orange
-            ) { appState.toggleAEAFWBLock() }
+        return HStack(alignment: .center, spacing: 10) {
+            // Left Column: EV Bias Dial + AE/AF Lock
+            VStack(spacing: 6) {
+                Text("EV BIAS")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.6))
+
+                VerticalBlackmagicDial(
+                    value: Binding(
+                        get: { Double(appState.manualParams.exposureBiasEV) },
+                        set: { val in
+                            appState.updateExposure { p in
+                                p.isExposureManual = false
+                                p.exposureBiasEV = Float((val * 4.0).rounded() / 4.0)
+                            }
+                        }
+                    ),
+                    range: -2.0...2.0,
+                    displayText: String(format: "%+.1f EV", appState.manualParams.exposureBiasEV),
+                    accentColor: bmBlue
+                )
+
+                panelChip(
+                    title: "AE/AF LOCK",
+                    isSelected: appState.isAEAFWBLocked,
+                    activeColor: .orange
+                ) { appState.toggleAEAFWBLock() }
+            }
+
+            Divider()
+                .frame(maxHeight: 205)
+                .background(Color.white.opacity(0.18))
+
+            // Right Column: Continuous LED Flash / Torch Slider (0–100%)
+            VStack(spacing: 6) {
+                HStack(spacing: 3) {
+                    Image(systemName: torchPercent > 0 ? "bolt.fill" : "bolt.slash")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(torchPercent > 0 ? .yellow : .white.opacity(0.6))
+                    Text("FLASH")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.6))
+                }
+
+                if appState.supportsTorch {
+                    VerticalBlackmagicDial(
+                        value: Binding(
+                            get: { appState.torchLevel * 100.0 },
+                            set: { pct in
+                                let rounded = pct.rounded()
+                                appState.setTorchLevel(rounded <= 0.5 ? 0.0 : rounded / 100.0)
+                            }
+                        ),
+                        range: 0.0...100.0,
+                        displayText: torchPercent == 0 ? "OFF" : "\(torchPercent)%",
+                        accentColor: .yellow
+                    )
+
+                    panelChip(
+                        title: torchPercent > 0 ? "OFF" : "50%",
+                        isSelected: torchPercent > 0,
+                        activeColor: .yellow
+                    ) { appState.toggleTorchQuick() }
+                } else {
+                    Spacer(minLength: 36)
+                    VStack(spacing: 4) {
+                        Image(systemName: "bolt.slash.fill")
+                            .font(.system(size: 18))
+                            .foregroundColor(.white.opacity(0.35))
+                        Text("NO LED")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.4))
+                    }
+                    .frame(width: 62)
+                    Spacer(minLength: 36)
+                }
+            }
         }
     }
 
@@ -1237,6 +1318,134 @@ struct CameraHUDView: View {
                 panelChip(title: input.name, isSelected: isSel, activeColor: bmBlue) {
                     appState.selectAudioInput(uid: input.id)
                 }
+            }
+        }
+    }
+
+    // MARK: Panel 12 — Right-Side LUT, Gamma Assist ON/OFF & Embed LUT Panel
+
+    private var lutRightPanel: some View {
+        VStack(spacing: 6) {
+            Text("LUT & GAMMA")
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                .foregroundColor(.white.opacity(0.6))
+
+            // 1. Gamma Display Assist ON/OFF Toggle
+            Button {
+                appState.enableGammaAssist.toggle()
+                appState.syncPipelineRenderConfig()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: appState.enableGammaAssist ? "sun.max.fill" : "sun.min")
+                        .font(.system(size: 10.5, weight: .bold))
+                    Text(appState.enableGammaAssist ? "GAMMA ASSIST: ON" : "GAMMA ASSIST: OFF")
+                        .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+                }
+                .foregroundColor(appState.enableGammaAssist ? .black : .white)
+                .frame(width: 146, height: 28)
+                .background(appState.enableGammaAssist ? Color.yellow : Color.white.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+
+            // 2. Embed LUT Mode Quick Cycle (Off / Meta-LUT / Display LUT x33)
+            Button {
+                let all = EmbedLUTMode.allCases
+                if let idx = all.firstIndex(of: appState.embedLUTMode) {
+                    appState.embedLUTMode = all[(idx + 1) % all.count]
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text("EMBED:")
+                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.7))
+                    Text(appState.embedLUTMode.shortLabel)
+                        .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                        .foregroundColor(appState.embedLUTMode == .off ? .white.opacity(0.75) : .cyan)
+                }
+                .frame(width: 146, height: 22)
+                .background(Color.white.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isRecording)
+
+            Divider().frame(width: 140).background(Color.white.opacity(0.18))
+
+            // 3. 3D LUT Mode Selector (OFF / PREVIEW / BURN-IN)
+            HStack(spacing: 4) {
+                ForEach(LUTApplicationMode.allCases) { mode in
+                    let isSel = appState.lutMode == mode
+                    Button {
+                        if mode != .off && appState.activeLUT == nil {
+                            if let first = appState.savedLUTURLs.first {
+                                appState.selectSavedLUT(url: first)
+                                appState.lutMode = mode
+                                appState.syncPipelineRenderConfig()
+                            } else {
+                                appState.showTemporaryWarning("Belum ada .cube — impor di Settings → Color & LUT.")
+                            }
+                        } else {
+                            appState.lutMode = mode
+                            appState.syncPipelineRenderConfig()
+                        }
+                    } label: {
+                        Text(mode.shortLabel)
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity, minHeight: 23)
+                            .background(isSel ? (mode == .burnIn ? Color.orange : bmBlue) : Color.white.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(width: 146)
+
+            // 4. Saved .cube LUT Quick List
+            if appState.savedLUTURLs.isEmpty {
+                Button {
+                    activePanel = nil
+                    presentedSettingsTab = .colorLUT
+                } label: {
+                    Label("Import .cube LUT", systemImage: "plus.circle")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(bmBlue)
+                        .frame(width: 146, height: 26)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 3) {
+                        ForEach(appState.savedLUTURLs, id: \.self) { url in
+                            let isActive = appState.activeLUT?.fileURL == url && appState.lutMode != .off
+                            Button {
+                                appState.selectSavedLUT(url: url)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(url.deletingPathExtension().lastPathComponent)
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Spacer()
+                                    if isActive {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 8.5, weight: .bold))
+                                    }
+                                }
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 7)
+                                .frame(width: 146, height: 24)
+                                .background(isActive ? bmBlue : Color.white.opacity(0.10))
+                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxHeight: 82)
             }
         }
     }
@@ -1377,11 +1586,11 @@ struct CameraHUDView: View {
 
             Spacer(minLength: 5)
 
-            // 3. Exposure / EV (+/-)
+            // 3. Exposure / EV (+/-) & Flash/Torch 0–100%
             railToolButton(
                 systemImage: "plusminus.circle",
-                isActive: activePanel == .exposureEV || activePanel == .iso,
-                badgeText: nil
+                isActive: activePanel == .exposureEV || activePanel == .iso || appState.torchLevel > 0.005,
+                badgeText: appState.torchLevel > 0.005 ? "⚡" : nil
             ) { togglePanel(.exposureEV) }
 
             Spacer(minLength: 8)
@@ -1419,21 +1628,22 @@ struct CameraHUDView: View {
 
             Spacer(minLength: 5)
 
-            // 6. Quick LUT Toggle
+            // 6. LUT & Gamma Assist Right-Side Menu
             Button {
-                appState.toggleLUTQuick()
+                togglePanel(.lutMenu)
             } label: {
+                let lutLit = activePanel == .lutMenu || appState.lutMode != .off || appState.isGammaAssistCurrentlyActive
                 VStack(spacing: 3) {
                     Text("LUT")
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(appState.lutMode != .off ? .black : .white)
+                        .foregroundColor(activePanel == .lutMenu ? .white : (appState.lutMode != .off ? .black : (appState.isGammaAssistCurrentlyActive ? .black : .white)))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2.5)
-                        .background(appState.lutMode != .off ? Color.white : Color.clear)
+                        .background(activePanel == .lutMenu ? bmBlue : (appState.lutMode != .off ? Color.white : (appState.isGammaAssistCurrentlyActive ? Color.yellow : Color.clear)))
                         .clipShape(RoundedRectangle(cornerRadius: 4))
-                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.8), lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(lutLit ? Color.clear : Color.white.opacity(0.8), lineWidth: 1))
                     Circle()
-                        .fill(appState.lutMode != .off ? Color.white : Color.clear)
+                        .fill(lutLit ? (appState.isGammaAssistCurrentlyActive && appState.lutMode == .off ? Color.yellow : Color.white) : Color.clear)
                         .frame(width: 4, height: 4)
                 }
             }

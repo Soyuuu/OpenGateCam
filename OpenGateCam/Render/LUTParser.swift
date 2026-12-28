@@ -233,4 +233,134 @@ enum LUTParser {
             texture: texture
         )
     }
+
+    // MARK: - Core Image RGBA Float32 Parser, 33^3 Resampler & Zlib Helpers (Embed LUT / Media Preview)
+
+    /// Parses `.cube` text into RGBA Float32 cube data suitable for `CIColorCubeWithColorSpace`.
+    static func parseCubeTextToRGBAFloat32(_ content: String) -> (dimension: Int, data: Data)? {
+        var lutSize: Int?
+        var floats: [Float] = []
+
+        for rawLine in content.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+
+            let upper = trimmed.uppercased()
+            if upper.hasPrefix("TITLE") || upper.hasPrefix("DOMAIN_MIN") ||
+                upper.hasPrefix("DOMAIN_MAX") || upper.hasPrefix("LUT_1D_SIZE") ||
+                upper.hasPrefix("LUT_3D_INPUT_RANGE") {
+                continue
+            }
+            if upper.hasPrefix("LUT_3D_SIZE") {
+                let parts = trimmed.split(whereSeparator: \.isWhitespace)
+                if parts.count >= 2, let parsed = Int(parts[1]), parsed >= 2, parsed <= 65 {
+                    lutSize = parsed
+                    floats.reserveCapacity(parsed * parsed * parsed * 4)
+                }
+                continue
+            }
+
+            let parts = trimmed.split(whereSeparator: \.isWhitespace)
+            if parts.count >= 3,
+               let r = Float(parts[0]),
+               let g = Float(parts[1]),
+               let b = Float(parts[2]) {
+                floats.append(min(max(r, 0.0), 1.0))
+                floats.append(min(max(g, 0.0), 1.0))
+                floats.append(min(max(b, 0.0), 1.0))
+                floats.append(1.0)
+            }
+        }
+
+        guard let dim = lutSize, floats.count == dim * dim * dim * 4 else { return nil }
+        let data = floats.withUnsafeBufferPointer { Data(buffer: $0) }
+        return (dim, data)
+    }
+
+    static func parseCubeURLToRGBAFloat32(_ url: URL) -> (dimension: Int, data: Data)? {
+        guard let content = try? String(contentsOf: url, encoding: .utf8) ?? String(contentsOf: url, encoding: .ascii) else {
+            return nil
+        }
+        return parseCubeTextToRGBAFloat32(content)
+    }
+
+    /// Resamples any 17/33/65-point `.cube` text into a clean 33x33x33 `.cube` text (trilinear interpolation).
+    static func normalizeCubeFileTo33Text(url: URL, title: String) -> String? {
+        guard let content = try? String(contentsOf: url, encoding: .utf8) ?? String(contentsOf: url, encoding: .ascii),
+              let (srcDim, data) = parseCubeTextToRGBAFloat32(content) else {
+            return nil
+        }
+        if srcDim == 33 {
+            return content
+        }
+
+        let srcFloats: [Float] = data.withUnsafeBytes { raw in
+            Array(raw.bindMemory(to: Float.self))
+        }
+
+        func sample(r: Int, g: Int, b: Int) -> SIMD3<Float> {
+            let rr = min(max(r, 0), srcDim - 1)
+            let gg = min(max(g, 0), srcDim - 1)
+            let bb = min(max(b, 0), srcDim - 1)
+            let idx = ((bb * srcDim + gg) * srcDim + rr) * 4
+            return SIMD3<Float>(srcFloats[idx], srcFloats[idx + 1], srcFloats[idx + 2])
+        }
+
+        func trilinear(_ uvw: SIMD3<Float>) -> SIMD3<Float> {
+            let scaled = uvw * Float(srcDim - 1)
+            let r0 = Int(floor(scaled.x)), g0 = Int(floor(scaled.y)), b0 = Int(floor(scaled.z))
+            let fr = scaled.x - Float(r0), fg = scaled.y - Float(g0), fb = scaled.z - Float(b0)
+
+            let c000 = sample(r: r0, g: g0, b: b0)
+            let c100 = sample(r: r0 + 1, g: g0, b: b0)
+            let c010 = sample(r: r0, g: g0 + 1, b: b0)
+            let c110 = sample(r: r0 + 1, g: g0 + 1, b: b0)
+            let c001 = sample(r: r0, g: g0, b: b0 + 1)
+            let c101 = sample(r: r0 + 1, g: g0, b: b0 + 1)
+            let c011 = sample(r: r0, g: g0 + 1, b: b0 + 1)
+            let c111 = sample(r: r0 + 1, g: g0 + 1, b: b0 + 1)
+
+            let c00 = c000 + (c100 - c000) * fr
+            let c10 = c010 + (c110 - c010) * fr
+            let c01 = c001 + (c101 - c001) * fr
+            let c11 = c011 + (c111 - c011) * fr
+
+            let c0 = c00 + (c10 - c00) * fg
+            let c1 = c01 + (c11 - c01) * fg
+            return c0 + (c1 - c0) * fb
+        }
+
+        let dstDim = 33
+        let denom = Float(dstDim - 1)
+        var lines: [String] = []
+        lines.reserveCapacity(dstDim * dstDim * dstDim + 8)
+        lines.append("# Resampled 33x33x33 Display LUT by OpenGateCam")
+        lines.append("TITLE \"\(title)\"")
+        lines.append("LUT_3D_SIZE \(dstDim)")
+        lines.append("DOMAIN_MIN 0.0 0.0 0.0")
+        lines.append("DOMAIN_MAX 1.0 1.0 1.0")
+
+        for bIdx in 0..<dstDim {
+            let b = Float(bIdx) / denom
+            for gIdx in 0..<dstDim {
+                let g = Float(gIdx) / denom
+                for rIdx in 0..<dstDim {
+                    let r = Float(rIdx) / denom
+                    let out = trilinear(SIMD3<Float>(r, g, b))
+                    lines.append(String(format: "%.6f %.6f %.6f", out.x, out.y, out.z))
+                }
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    static func compressUTF8(_ text: String) -> Data? {
+        guard let raw = text.data(using: .utf8) else { return nil }
+        return try? (raw as NSData).compressed(using: .zlib) as Data
+    }
+
+    static func decompressUTF8(_ data: Data) -> String? {
+        guard let raw = try? (data as NSData).decompressed(using: .zlib) as Data else { return nil }
+        return String(data: raw, encoding: .utf8)
+    }
 }

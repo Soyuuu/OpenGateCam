@@ -31,6 +31,7 @@ struct ClipDescriptor: Sendable {
     let baseName: String
     let videoURL: URL
     let sidecarGCSVURL: URL
+    let sidecarCubeURL: URL
 
     var fileName: String {
         videoURL.lastPathComponent
@@ -42,10 +43,12 @@ struct RecordedClipItem: Identifiable, Hashable, Sendable {
     let baseName: String
     let videoURL: URL
     let gcsvURL: URL?
+    let cubeURL: URL?
     let fileSizeBytes: Int64
     let createdAt: Date
 
     var hasGCSV: Bool { gcsvURL != nil }
+    var hasCube: Bool { cubeURL != nil }
 
     var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
@@ -137,6 +140,7 @@ final class ClipStore {
             let base = Self.formatClipBaseName(candidate)
             let videoURL = clipsDirectoryURL.appendingPathComponent("\(base).\(container.fileExtension)")
             let gcsvURL = clipsDirectoryURL.appendingPathComponent("\(base).gcsv")
+            let cubeURL = clipsDirectoryURL.appendingPathComponent("\(base).cube")
             if !FileManager.default.fileExists(atPath: videoURL.path) &&
                !FileManager.default.fileExists(atPath: gcsvURL.path) {
                 nextClipIndex = candidate + 1
@@ -144,7 +148,8 @@ final class ClipStore {
                     index: candidate,
                     baseName: base,
                     videoURL: videoURL,
-                    sidecarGCSVURL: gcsvURL
+                    sidecarGCSVURL: gcsvURL,
+                    sidecarCubeURL: cubeURL
                 )
             }
             candidate += 1
@@ -181,6 +186,8 @@ final class ClipStore {
             let base = url.deletingPathExtension().lastPathComponent
             let candidateGCSV = clipsDirectoryURL.appendingPathComponent("\(base).gcsv")
             let gcsvURL = fm.fileExists(atPath: candidateGCSV.path) ? candidateGCSV : nil
+            let candidateCube = clipsDirectoryURL.appendingPathComponent("\(base).cube")
+            let cubeURL = fm.fileExists(atPath: candidateCube.path) ? candidateCube : nil
 
             let values = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey])
             let size = Int64(values?.fileSize ?? 0)
@@ -192,6 +199,7 @@ final class ClipStore {
                     baseName: base,
                     videoURL: url,
                     gcsvURL: gcsvURL,
+                    cubeURL: cubeURL,
                     fileSizeBytes: size,
                     createdAt: date
                 )
@@ -205,6 +213,9 @@ final class ClipStore {
         try? FileManager.default.removeItem(at: item.videoURL)
         if let gcsv = item.gcsvURL {
             try? FileManager.default.removeItem(at: gcsv)
+        }
+        if let cube = item.cubeURL {
+            try? FileManager.default.removeItem(at: cube)
         }
     }
 
