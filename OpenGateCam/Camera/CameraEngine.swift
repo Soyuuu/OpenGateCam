@@ -83,6 +83,7 @@ final class CameraEngine: NSObject {
     private var currentBaseFPS: Double = 24.0
     private var currentManualParams = ManualControlParameters()
     private var currentTorchLevel: Float = 0.0
+    private var currentMinimalISPProcessing: Bool = true
     private var activeHorizontalFOV: Float = 66.0
 
     private var lastTelemetryTime: CFTimeInterval = 0
@@ -113,6 +114,7 @@ final class CameraEngine: NSObject {
         unlockedFormatID: Int?,
         nativeStabilization: NativeISPStabilizationMode,
         manualParams: ManualControlParameters,
+        minimalISPProcessing: Bool,
         interfaceOrientation: UIInterfaceOrientation,
         completion: @escaping (Result<CameraConfigurationSnapshot, Error>) -> Void
     ) {
@@ -121,6 +123,7 @@ final class CameraEngine: NSObject {
             self.currentInterfaceOrientation = interfaceOrientation
             self.currentManualParams = manualParams
             self.currentBaseFPS = targetFPS
+            self.currentMinimalISPProcessing = minimalISPProcessing
 
             do {
                 let snapshot = try self.applyConfigurationLocked(
@@ -148,6 +151,7 @@ final class CameraEngine: NSObject {
         unlockedFormatID: Int?,
         nativeStabilization: NativeISPStabilizationMode,
         manualParams: ManualControlParameters,
+        minimalISPProcessing: Bool,
         interfaceOrientation: UIInterfaceOrientation,
         completion: @escaping (Result<CameraConfigurationSnapshot, Error>) -> Void
     ) {
@@ -156,6 +160,7 @@ final class CameraEngine: NSObject {
             self.currentInterfaceOrientation = interfaceOrientation
             self.currentManualParams = manualParams
             self.currentBaseFPS = targetFPS
+            self.currentMinimalISPProcessing = minimalISPProcessing
 
             do {
                 let snapshot = try self.applyConfigurationLocked(
@@ -238,6 +243,38 @@ final class CameraEngine: NSObject {
                 Self.applyTorchLevelLocked(clamped, to: device)
             } catch {}
         }
+    }
+
+    /// Live toggle for Minimal ISP Processing (disables Video HDR, Global Tone Mapping,
+    /// Geometric Distortion Warping & Auto Low-Light Boost to stay as close to raw sensor as iOS permits).
+    func setMinimalISPProcessing(_ enabled: Bool) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.currentMinimalISPProcessing = enabled
+            guard let device = self.currentVideoDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                Self.applyISPProcessingLocked(minimal: enabled, to: device)
+            } catch {}
+        }
+    }
+
+    private static func applyISPProcessingLocked(minimal: Bool, to device: AVCaptureDevice) {
+        device.automaticallyAdjustsVideoHDREnabled = false
+        if device.activeFormat.isVideoHDRSupported {
+            device.isVideoHDREnabled = false
+        }
+        if device.activeFormat.isGlobalToneMappingSupported {
+            device.isGlobalToneMappingEnabled = !minimal
+        }
+        if device.isGeometricDistortionCorrectionSupported {
+            device.isGeometricDistortionCorrectionEnabled = !minimal
+        }
+        if device.isLowLightBoostSupported {
+            device.automaticallyEnablesLowLightBoostWhenAvailable = !minimal
+        }
+        device.isSubjectAreaChangeMonitoringEnabled = !minimal
     }
 
     private static func applyTorchLevelLocked(_ level: Float, to device: AVCaptureDevice) {
@@ -592,13 +629,7 @@ final class CameraEngine: NSObject {
             defer { device.unlockForConfiguration() }
 
             device.activeFormat = chosenPair.format
-            device.automaticallyAdjustsVideoHDREnabled = false
-            if device.activeFormat.isVideoHDRSupported {
-                device.isVideoHDREnabled = false
-            }
-            if device.activeFormat.isGlobalToneMappingSupported {
-                device.isGlobalToneMappingEnabled = false
-            }
+            Self.applyISPProcessingLocked(minimal: currentMinimalISPProcessing, to: device)
 
             if device.activeFormat.supportedColorSpaces.contains(.P3_D65) {
                 device.activeColorSpace = .P3_D65

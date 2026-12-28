@@ -267,7 +267,7 @@ struct CameraHUDView: View {
             // Right group: ISO | WB | TINT | Format Badge | Battery
             HStack(spacing: 7) {
                 topParamButton(
-                    label: "ISO",
+                    label: appState.isExpandableISOActive ? "ISO EXT" : "ISO",
                     value: "\(Int((appState.manualParams.isExposureManual ? appState.manualParams.iso : appState.liveISO).rounded()))",
                     isSelected: activePanel == .iso,
                     isLocked: appState.manualParams.isExposureManual || appState.isExposureLockedForRecord
@@ -426,6 +426,22 @@ struct CameraHUDView: View {
                     .padding(.vertical, 2)
                     .background(Color.yellow)
                     .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Expandable ISO Digital Gain Badge
+            if appState.isExpandableISOActive {
+                Button {
+                    togglePanel(.iso)
+                } label: {
+                    Text(String(format: "EXT +%.1fEV", appState.expandableISOBoostEV))
+                        .font(.system(size: 8, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.orange)
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
                 }
                 .buttonStyle(.plain)
             }
@@ -723,67 +739,97 @@ struct CameraHUDView: View {
         }
     }
 
-    // MARK: Panel 2 — ISO Right-Side Vertical Dial & Presets [Exact Screenshot 1!]
+    // MARK: Panel 2 — ISO Right-Side Logarithmic Vertical Dial, Presets & Expandable 25600
 
     private var isoRightPanel: some View {
-        let currentISO = appState.manualParams.isExposureManual ? appState.manualParams.iso : appState.liveISO
-        let presets: [Float] = [3200, 1600, 800, 400, 200, 100, 50].filter {
-            $0 >= appState.deviceBounds.minISO && $0 <= appState.deviceBounds.maxISO
+        let minISO = max(Double(appState.deviceBounds.minISO), 16.0)
+        let maxISO = max(Double(appState.effectiveMaxISO), minISO + 1.0)
+        let hwMaxISO = Double(appState.deviceBounds.maxISO)
+        let currentISO = min(max(Double(appState.manualParams.isExposureManual ? appState.manualParams.iso : appState.liveISO), minISO), maxISO)
+        let isExtActive = appState.isExpandableISOActive
+
+        let candidatePresets: [Float] = appState.enableExpandableISO
+            ? [25600, 12800, 6400, 3200, 1600, 800, 400, 200, 100, 50]
+            : [3200, 1600, 800, 400, 200, 100, 50]
+        let presets = candidatePresets.filter {
+            Double($0) >= minISO - 0.5 && Double($0) <= maxISO + 0.5
         }
 
-        return VStack(spacing: 8) {
+        return VStack(spacing: 7) {
             HStack(alignment: .center, spacing: 10) {
-                // Left: Vertical Drag Wheel with Blue Pointer Needle
+                // Left: Logarithmic Vertical Drag Wheel (smooth per-stop sweep from minISO up to 25600!)
                 VerticalBlackmagicDial(
                     value: Binding(
-                        get: { Double(currentISO) },
-                        set: { val in
+                        get: { log2(max(currentISO, 1.0)) },
+                        set: { logVal in
+                            let rawISO = pow(2.0, logVal)
+                            let snapped: Double
+                            if rawISO >= 6400 {
+                                snapped = (rawISO / 400.0).rounded() * 400.0
+                            } else if rawISO >= 1600 {
+                                snapped = (rawISO / 100.0).rounded() * 100.0
+                            } else if rawISO >= 400 {
+                                snapped = (rawISO / 25.0).rounded() * 25.0
+                            } else {
+                                snapped = (rawISO / 10.0).rounded() * 10.0
+                            }
+                            let finalISO = min(max(snapped, minISO), maxISO)
                             appState.updateExposure { p in
                                 p.isExposureManual = true
-                                p.iso = Float(val)
+                                p.iso = Float(finalISO)
                             }
                         }
                     ),
-                    range: Double(appState.deviceBounds.minISO)...Double(appState.deviceBounds.maxISO),
-                    displayText: "\(Int(currentISO.rounded()))",
-                    accentColor: bmBlue
+                    range: log2(minISO)...log2(maxISO),
+                    displayText: isExtActive ? "\(Int(currentISO.rounded())) EXT" : "\(Int(currentISO.rounded()))",
+                    accentColor: isExtActive ? .orange : bmBlue
                 )
 
-                // Right: Stacked Preset Numbers (1600 / 800 / 400 / 200 / 100)
-                VStack(spacing: 6) {
-                    ForEach(presets, id: \.self) { isoVal in
-                        let isSel = appState.manualParams.isExposureManual && abs(currentISO - isoVal) < (isoVal * 0.12)
-                        Button {
-                            appState.updateExposure { p in
-                                p.isExposureManual = true
-                                p.iso = isoVal
+                // Right: Scrollable Stacked Preset Numbers (up to 25600 when Expandable ISO ON)
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 4) {
+                        ForEach(presets, id: \.self) { isoVal in
+                            let isExtPreset = Double(isoVal) > hwMaxISO + 1.0
+                            let isSel = appState.manualParams.isExposureManual && abs(currentISO - Double(isoVal)) < (Double(isoVal) * 0.12)
+                            Button {
+                                appState.updateExposure { p in
+                                    p.isExposureManual = true
+                                    p.iso = isoVal
+                                }
+                            } label: {
+                                Text("\(Int(isoVal))")
+                                    .font(.system(size: 11.5, weight: isSel ? .bold : .medium, design: .monospaced))
+                                    .foregroundColor(isSel ? .white : (isExtPreset ? .orange : .white.opacity(0.88)))
+                                    .frame(width: 48, height: 22)
+                                    .background(isSel ? (isExtPreset ? Color.orange : bmBlue) : Color.white.opacity(0.06))
+                                    .clipShape(RoundedRectangle(cornerRadius: 5))
                             }
-                        } label: {
-                            Text("\(Int(isoVal))")
-                                .font(.system(size: 12.5, weight: isSel ? .bold : .medium))
-                                .foregroundColor(isSel ? .white : .white.opacity(0.85))
-                                .frame(width: 44, height: 24)
-                                .background(isSel ? bmBlue : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
+                .frame(maxHeight: 175)
             }
 
-            // Bottom Auto / Manual + Auto-Lock on Record Chips
-            HStack(spacing: 6) {
+            // Bottom Auto / Manual + Auto-Lock + EXT 25K Chips
+            HStack(spacing: 5) {
                 panelChip(
-                    title: appState.manualParams.isExposureManual ? "MANUAL" : "AUTO",
+                    title: appState.manualParams.isExposureManual ? "MAN" : "AUTO",
                     isSelected: !appState.manualParams.isExposureManual,
                     activeColor: bmBlue
                 ) { appState.toggleExposureManual() }
 
                 panelChip(
-                    title: appState.isoAutoLockOnRecord ? "REC LOCK" : "NO LOCK",
+                    title: "LOCK",
                     isSelected: appState.isoAutoLockOnRecord,
                     activeColor: .orange
                 ) { appState.isoAutoLockOnRecord.toggle() }
+
+                panelChip(
+                    title: "25K",
+                    isSelected: appState.enableExpandableISO,
+                    activeColor: .orange
+                ) { appState.setExpandableISO(!appState.enableExpandableISO) }
             }
         }
     }

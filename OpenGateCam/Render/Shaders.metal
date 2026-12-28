@@ -41,7 +41,11 @@ struct PipelineUniforms {
     uint enableFalseColor;      // offset 244 (4 bytes)
     uint isRecordPass;          // offset 248 (4 bytes)
     uint useBT2020YCbCr;        // offset 252 (4 bytes)
-};                              // Total: 256 bytes, align 16
+    float isoDigitalGain;       // offset 256 (4 bytes) - linear gain >1.0 for Expandable ISO (up to 25600)
+    uint _pad0;                 // offset 260 (4 bytes)
+    uint _pad1;                 // offset 264 (4 bytes)
+    uint _pad2;                 // offset 268 (4 bytes)
+};                              // Total: 272 bytes, align 16
 
 vertex VertexOut fullscreenVertex(uint vid [[vertex_id]]) {
     const float2 positions[3] = {
@@ -151,6 +155,22 @@ inline float3 linearizeRec709(float3 rgb) {
     );
 }
 
+inline float encodeRec709Channel(float v) {
+    float c = clamp(v, 0.0f, 1.0f);
+    if (c < 0.018f) {
+        return 4.5f * c;
+    }
+    return clamp(1.099f * pow(c, 0.45f) - 0.099f, 0.0f, 1.0f);
+}
+
+inline float3 encodeRec709(float3 lin) {
+    return float3(
+        encodeRec709Channel(lin.r),
+        encodeRec709Channel(lin.g),
+        encodeRec709Channel(lin.b)
+    );
+}
+
 inline float encodeLogChannel(float R, LogShaderParams p) {
     if (R >= p.Rt) {
         return p.gamma * log2(R + p.beta) + p.delta;
@@ -203,9 +223,16 @@ inline float3 evaluateColorPipeline(
         baseRec709RGB = mix(prevRGB, baseRec709RGB, u.temporalWeight);
     }
 
+    // Expandable ISO Digital Linear Gain (applied in linear light BEFORE Log / Rec.709 / LUT)
+    float gain = max(u.isoDigitalGain, 1.0f);
+    bool hasDigitalGain = gain > 1.001f;
+
     // Gamma Display Assist (Preview Only): when shooting Log without a custom LUT,
     // display the clean Rec.709 monitoring image on screen while recording pure Log to disk!
     if (u.isRecordPass == 0u && u.enableLog != 0u && u.enableLUT == 0u && u.logParams.enableGammaAssist != 0u) {
+        if (hasDigitalGain) {
+            return encodeRec709(linearizeRec709(baseRec709RGB) * gain);
+        }
         return baseRec709RGB;
     }
 
@@ -213,13 +240,15 @@ inline float3 evaluateColorPipeline(
 
     // Optional Software Log (Apple Log Rec.2020 or Apple Log 2 Apple Wide Gamut)
     if (u.enableLog != 0u) {
-        float3 lin = linearizeRec709(rgb);
+        float3 lin = linearizeRec709(rgb) * gain;
         float3 targetLin = max(u.gamutMatrix * lin, float3(u.logParams.R0));
         rgb = clamp(float3(
             encodeLogChannel(targetLin.r, u.logParams),
             encodeLogChannel(targetLin.g, u.logParams),
             encodeLogChannel(targetLin.b, u.logParams)
         ), 0.0f, 1.0f);
+    } else if (hasDigitalGain) {
+        rgb = encodeRec709(linearizeRec709(rgb) * gain);
     }
 
     // Optional 3D LUT (.cube)

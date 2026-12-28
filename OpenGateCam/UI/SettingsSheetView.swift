@@ -214,6 +214,14 @@ struct SettingsSheetView: View {
             }
 
             Section("Exposure, Auto-Lock & Camera Behavior") {
+                Toggle("Expandable ISO (up to 25600)", isOn: Binding(
+                    get: { appState.enableExpandableISO },
+                    set: { appState.setExpandableISO($0) }
+                ))
+                Text("Di atas batas hardware sensor (~\(Int(appState.deviceBounds.maxISO))), ISO diperluas hingga 25600 memakai GPU linear gain sebelum kurva Log/Rec.709 (shadow noise lebih terasa, ideal untuk kondisi sangat gelap).")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
                 Toggle("Auto ISO Lock saat Record", isOn: $appState.isoAutoLockOnRecord)
                 Toggle("AWB Auto-Lock saat Record", isOn: $appState.awbAutoLockOnRecord)
                 Text("Saat mode Auto ISO / AWB aktif, exposure & warna otomatis dikunci begitu tombol Record ditekan agar tidak berubah di tengah klip.")
@@ -241,6 +249,23 @@ struct SettingsSheetView: View {
                         appState.syncPipelineRenderConfig()
                     }
                 ))
+            }
+
+            Section("Sensor Processing (Mendekati Raw Sensor)") {
+                Toggle("Minimal ISP Processing (Clean Sensor)", isOn: Binding(
+                    get: { appState.minimalISPProcessing },
+                    set: { appState.setMinimalISPProcessing($0) }
+                ))
+                Text("Mematikan semua processing ISP yang diizinkan iOS: Video HDR, Global Tone Mapping, Geometric Distortion Warping (13mm/26mm), dan Auto Low-Light Boost. Matikan jika ingin koreksi distorsi standar Apple.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                Button {
+                    appState.applyMaxRawLikePreset()
+                } label: {
+                    Label("Apply Max Raw-Like Preset (10-bit All-I 150M)", systemImage: "sparkles")
+                }
+                .disabled(appState.isRecording)
             }
 
             Section("All Unlocked Formats (\(appState.selectedLens.focalLengthLabel) \(appState.selectedLens.label))") {

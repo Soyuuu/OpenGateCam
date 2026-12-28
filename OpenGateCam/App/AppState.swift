@@ -116,6 +116,8 @@ private struct PersistedAppSettings: Codable {
     var shutterDisplayUnitRaw: String
     var isoAutoLockOnRecord: Bool
     var awbAutoLockOnRecord: Bool
+    var enableExpandableISO: Bool?
+    var minimalISPProcessing: Bool?
 
     var gyroEISLevelRaw: String
     var nativeISPStabilizationRaw: String
@@ -196,6 +198,8 @@ final class AppState: ObservableObject {
     @Published var isExposureLockedForRecord: Bool = false
     @Published var awbAutoLockOnRecord: Bool = true
     @Published var isAWBLockedForRecord: Bool = false
+    @Published var enableExpandableISO: Bool = false
+    @Published var minimalISPProcessing: Bool = true
 
     // MARK: - Stabilization & Gyroflow GCSV
     @Published var gyroEISLevel: GyroEISLevel = .off
@@ -324,6 +328,28 @@ final class AppState: ObservableObject {
         currentDigitalZoomFactor > 1.02
     }
 
+    var effectiveMaxISO: Float {
+        enableExpandableISO ? max(deviceBounds.maxISO, 25_600.0) : deviceBounds.maxISO
+    }
+
+    var activeISODigitalGain: Float {
+        guard manualParams.isExposureManual,
+              enableExpandableISO,
+              manualParams.iso > deviceBounds.maxISO + 0.5 else {
+            return 1.0
+        }
+        let hwMax = max(deviceBounds.maxISO, 1.0)
+        return min(max(manualParams.iso / hwMax, 1.0), 16.0)
+    }
+
+    var isExpandableISOActive: Bool {
+        activeISODigitalGain > 1.005
+    }
+
+    var expandableISOBoostEV: Float {
+        isExpandableISOActive ? log2f(activeISODigitalGain) : 0.0
+    }
+
     var effectiveFocalLengthLabel: String {
         "\(Int(targetFocalLengthMM.rounded()))mm"
     }
@@ -395,6 +421,8 @@ final class AppState: ObservableObject {
             shutterDisplayUnitRaw: shutterDisplayUnit.rawValue,
             isoAutoLockOnRecord: isoAutoLockOnRecord,
             awbAutoLockOnRecord: awbAutoLockOnRecord,
+            enableExpandableISO: enableExpandableISO,
+            minimalISPProcessing: minimalISPProcessing,
             gyroEISLevelRaw: gyroEISLevel.rawValue,
             nativeISPStabilizationRaw: nativeISPStabilization.rawValue,
             gcsvModeRaw: gcsvMode.rawValue,
@@ -475,6 +503,8 @@ final class AppState: ObservableObject {
         if let unit = ShutterDisplayUnit(rawValue: saved.shutterDisplayUnitRaw) { shutterDisplayUnit = unit }
         isoAutoLockOnRecord = saved.isoAutoLockOnRecord
         awbAutoLockOnRecord = saved.awbAutoLockOnRecord
+        if let extISO = saved.enableExpandableISO { enableExpandableISO = extISO }
+        if let minISP = saved.minimalISPProcessing { minimalISPProcessing = minISP }
 
         if let eis = GyroEISLevel(rawValue: saved.gyroEISLevelRaw) { gyroEISLevel = eis }
         if let isp = NativeISPStabilizationMode(rawValue: saved.nativeISPStabilizationRaw) { nativeISPStabilization = isp }
@@ -783,6 +813,7 @@ final class AppState: ObservableObject {
             unlockedFormatID: selectedUnlockedFormatID,
             nativeStabilization: nativeISPStabilization,
             manualParams: manualParams,
+            minimalISPProcessing: minimalISPProcessing,
             interfaceOrientation: currentInterfaceOrientation()
         ) { [weak self] result in
             guard let self else { return }
@@ -809,6 +840,7 @@ final class AppState: ObservableObject {
             unlockedFormatID: selectedUnlockedFormatID,
             nativeStabilization: nativeISPStabilization,
             manualParams: manualParams,
+            minimalISPProcessing: minimalISPProcessing,
             interfaceOrientation: currentInterfaceOrientation()
         ) { [weak self] result in
             guard let self else { return }
@@ -851,6 +883,10 @@ final class AppState: ObservableObject {
             torchLevel = 0.0
         }
         deviceBounds = snapshot.bounds
+
+        if !enableExpandableISO && manualParams.iso > snapshot.bounds.maxISO {
+            manualParams.iso = snapshot.bounds.maxISO
+        }
 
         if !snapshot.bounds.supportsManualFocus && manualParams.isFocusManual {
             manualParams.isFocusManual = false
@@ -1249,6 +1285,34 @@ final class AppState: ObservableObject {
         }
     }
 
+    // MARK: - Expandable ISO (up to 25600) & Minimal ISP Clean Sensor Mode
+
+    func setExpandableISO(_ enabled: Bool) {
+        enableExpandableISO = enabled
+        if !enabled && manualParams.iso > deviceBounds.maxISO {
+            manualParams.iso = deviceBounds.maxISO
+            cameraEngine.applyExposureOnly(manualParams, baseFPS: targetFPS)
+        }
+        syncPipelineRenderConfig()
+    }
+
+    func setMinimalISPProcessing(_ enabled: Bool) {
+        minimalISPProcessing = enabled
+        cameraEngine.setMinimalISPProcessing(enabled)
+        showTemporaryStatus(enabled ? "Minimal ISP ON (Clean Sensor)" : "Minimal ISP OFF (Standard Apple ISP)")
+    }
+
+    func applyMaxRawLikePreset() {
+        guard !isRecording else { return }
+        minimalISPProcessing = true
+        cameraEngine.setMinimalISPProcessing(true)
+        codec = .hevc10Bit
+        gopLength = .allIntra
+        bitrateMbps = 150.0
+        refreshClipAndStorageInfo()
+        showTemporaryStatus("Max Raw-Like: Minimal ISP + HEVC 10-bit All-I 150 Mbps")
+    }
+
     // MARK: - Stabilization & GCSV
 
     func setGyroEISLevel(_ level: GyroEISLevel) {
@@ -1393,6 +1457,7 @@ final class AppState: ObservableObject {
             cfg.logConstants = logConst
             cfg.colorMetadata = colorMetadata
             cfg.enableGammaAssist = enableGammaAssist
+            cfg.isoDigitalGain = activeISODigitalGain
             cfg.mirrorFrontPreview = mirrorFrontPreview
             cfg.isFrontCamera = selectedLens.isFront
             cfg.lutMode = lutMode
@@ -1787,11 +1852,11 @@ final class AppState: ObservableObject {
     }
 
     static var appShortVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.1"
     }
 
     static var appBuildNumber: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "9"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "10"
     }
 
     static var appVersionDisplay: String {

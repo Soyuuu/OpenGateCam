@@ -65,7 +65,7 @@ enum FocusPeakingColor: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-// MARK: - Shared Shader Uniforms (Must match Shaders.metal byte-for-byte: 256 bytes)
+// MARK: - Shared Shader Uniforms (Must match Shaders.metal byte-for-byte: 272 bytes)
 
 struct LogShaderParams {
     var R0: Float
@@ -113,6 +113,10 @@ struct PipelineUniforms {
     var enableFalseColor: UInt32
     var isRecordPass: UInt32
     var useBT2020YCbCr: UInt32
+    var isoDigitalGain: Float
+    var _pad0: UInt32
+    var _pad1: UInt32
+    var _pad2: UInt32
 }
 
 // MARK: - Pipeline Configuration Snapshot
@@ -122,6 +126,7 @@ struct PipelineRenderConfig {
     var logConstants: LogProfileConstants = .appleLogGen1
     var colorMetadata: ColorMetadataTag = .displayP3
     var enableGammaAssist: Bool = true
+    var isoDigitalGain: Float = 1.0
     var mirrorFrontPreview: Bool = true
     var isFrontCamera: Bool = false
     var lutMode: LUTApplicationMode = .off
@@ -557,7 +562,11 @@ final class MetalPipeline: NSObject {
             enablePeaking: cfg.enablePeaking ? 1 : 0,
             enableFalseColor: cfg.enableFalseColor ? 1 : 0,
             isRecordPass: isRecordPass ? 1 : 0,
-            useBT2020YCbCr: useBT2020 ? 1 : 0
+            useBT2020YCbCr: useBT2020 ? 1 : 0,
+            isoDigitalGain: max(cfg.isoDigitalGain, 1.0),
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0
         )
     }
 
