@@ -110,7 +110,7 @@ final class RAWTimeLapseEngine: NSObject, ObservableObject {
     private func startTimeLapse() {
         guard rawAvailable, !isCapturing else { return }
 
-        let folderName = "RAW_TL_\(Int(Date().timeIntervalSince1970 % 100000))"
+        let folderName = "RAW_TL_\(Int(Date().timeIntervalSince1970) % 100000)"
         let folderURL = clipStore.clipsDirectoryURL.appendingPathComponent(folderName, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
