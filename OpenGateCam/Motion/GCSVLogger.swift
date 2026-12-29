@@ -67,19 +67,19 @@ struct GCSVLensCalibration: Codable, Equatable, Sendable {
     static let `default` = GCSVLensCalibration(
         readoutTimeMs: 10.5,
         readoutDirection: .topToBottom,
-        orientation: "yXZ"
+        orientation: "XYZ"
     )
 
     static func defaultFor(lens: CameraLens) -> GCSVLensCalibration {
         switch lens {
         case .ultraWide:
-            return GCSVLensCalibration(readoutTimeMs: 10.5, readoutDirection: .topToBottom, orientation: "yXZ")
+            return GCSVLensCalibration(readoutTimeMs: 10.5, readoutDirection: .topToBottom, orientation: "XYZ")
         case .wide:
-            return GCSVLensCalibration(readoutTimeMs: 10.2, readoutDirection: .topToBottom, orientation: "yXZ")
+            return GCSVLensCalibration(readoutTimeMs: 10.2, readoutDirection: .topToBottom, orientation: "XYZ")
         case .telephoto:
-            return GCSVLensCalibration(readoutTimeMs: 10.5, readoutDirection: .topToBottom, orientation: "yXZ")
+            return GCSVLensCalibration(readoutTimeMs: 10.5, readoutDirection: .topToBottom, orientation: "XYZ")
         case .front:
-            return GCSVLensCalibration(readoutTimeMs: 12.0, readoutDirection: .topToBottom, orientation: "YXz")
+            return GCSVLensCalibration(readoutTimeMs: 12.0, readoutDirection: .topToBottom, orientation: "xYz")
         }
     }
 }
@@ -121,7 +121,7 @@ final class GCSVLogger {
     private var currentOpticalInfo: GyroflowClipOpticalInfo?
     private var liveEISWasActive: Bool = false
     private var recordingLandscapeLeft: Bool = false
-    private var resolvedOrientationForTake: String = "yXZ"
+    private var resolvedOrientationForTake: String = "XYZ"
     private var resolvedDirectionForTake: ReadoutDirection = .topToBottom
 
     private weak var eisController: GyroEISController?
@@ -132,9 +132,9 @@ final class GCSVLogger {
         self.eisController = eisController
     }
 
-    // Use v2 key so earlier builds with incorrect `.leftToRight` default automatically migrate to `.topToBottom` (0)!
+    // Use v3 key so earlier builds with `yXZ` / `.leftToRight` automatically migrate to verified `XYZ` + `.topToBottom` (0)!
     static func calibration(for lens: CameraLens) -> GCSVLensCalibration {
-        let key = "opengatecam.gcsv.cal.v2.\(lens.rawValue)"
+        let key = "opengatecam.gcsv.cal.v3.\(lens.rawValue)"
         guard let data = UserDefaults.standard.data(forKey: key),
               let decoded = try? JSONDecoder().decode(GCSVLensCalibration.self, from: data) else {
             return GCSVLensCalibration.defaultFor(lens: lens)
@@ -143,7 +143,7 @@ final class GCSVLogger {
     }
 
     static func saveCalibration(_ cal: GCSVLensCalibration, for lens: CameraLens) {
-        let key = "opengatecam.gcsv.cal.v2.\(lens.rawValue)"
+        let key = "opengatecam.gcsv.cal.v3.\(lens.rawValue)"
         if let data = try? JSONEncoder().encode(cal) {
             UserDefaults.standard.set(data, forKey: key)
         }
@@ -321,10 +321,14 @@ final class GCSVLogger {
         let unixTimestamp = Int64(Date().timeIntervalSince1970)
         let readoutStr = String(format: "%.2f", currentCalibration.readoutTimeMs)
 
-        // Auto-flip X/Y orientation between Landscape Right (yXZ) and Landscape Left (YxZ)
+        // Auto-flip X/Y signs between Landscape Right (XYZ) and Landscape Left (xyZ) (180° rotation around Z)
         let resolvedOrientation: String
         if recordingLandscapeLeft {
             switch currentCalibration.orientation {
+            case "XYZ": resolvedOrientation = "xyZ"
+            case "xyZ": resolvedOrientation = "XYZ"
+            case "xYz": resolvedOrientation = "Xyz"
+            case "Xyz": resolvedOrientation = "xYz"
             case "yXZ": resolvedOrientation = "YxZ"
             case "YxZ": resolvedOrientation = "yXZ"
             case "YXz": resolvedOrientation = "yxZ"

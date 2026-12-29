@@ -504,11 +504,11 @@ struct SettingsSheetView: View {
                     get: { appState.lensCalibration.orientation },
                     set: { o in appState.updateLensCalibration { $0.orientation = o } }
                 )) {
-                    Text("yXZ (Default iPhone)").tag("yXZ")
+                    Text("XYZ (Default iPhone)").tag("XYZ")
+                    Text("xyZ").tag("xyZ")
+                    Text("xYz (Front Cam)").tag("xYz")
+                    Text("yXZ").tag("yXZ")
                     Text("YxZ").tag("YxZ")
-                    Text("YXz").tag("YXz")
-                    Text("yxZ").tag("yxZ")
-                    Text("XYZ").tag("XYZ")
                 }
             }
 
