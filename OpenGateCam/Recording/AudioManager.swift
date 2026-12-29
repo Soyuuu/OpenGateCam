@@ -7,6 +7,46 @@ import UIKit
 
 // MARK: - Audio Pro Options
 
+enum MicModeOption: String, CaseIterable, Identifiable, Codable, Sendable {
+    case auto
+    case stereoFull
+    case backMic
+    case frontMic
+    case external
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "Auto (iPhone Camera)"
+        case .stereoFull: return "Stereo Full (All Mics)"
+        case .backMic: return "Mic Belakang (Back)"
+        case .frontMic: return "Mic Depan (Front)"
+        case .external: return "Mic Eksternal (Auto)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .auto: return "AUTO"
+        case .stereoFull: return "STEREO"
+        case .backMic: return "BACK"
+        case .frontMic: return "FRONT"
+        case .external: return "EXT"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .auto: return "Otomatis ikut arah lensa (Back/Front) & mic eksternal saat dicolok"
+        case .stereoFull: return "Stereo 2-channel landscape pakai array mikrofon iPhone"
+        case .backMic: return "Fokus tangkapan suara dari arah kamera belakang"
+        case .frontMic: return "Fokus suara pembicara / kamera depan (vlog)"
+        case .external: return "Prioritaskan mic Lightning / USB / 3.5mm / Bluetooth jika terhubung"
+        }
+    }
+}
+
 enum AudioCodecOption: String, CaseIterable, Identifiable, Codable, Sendable {
     case aac
     case pcm24Bit
@@ -98,6 +138,8 @@ struct AudioRouteSnapshot: Sendable {
     let inputs: [AudioInputOption]
     let activeDisplayName: String
     let compactDisplayName: String
+    let activeMicMode: MicModeOption
+    let externalInputName: String?
     let dataSources: [AudioDataSourceOption]
     let selectedDataSourceID: Int?
     let isAllMicsMode: Bool
@@ -176,7 +218,8 @@ final class AudioManager {
     private var limiterEnabled: Bool = true
     private var headphoneMonitorEnabled: Bool = false
     private var mixBackgroundMusicEnabled: Bool = false
-    private var isAllMicsPreferred: Bool = false
+    private var currentMicMode: MicModeOption = .auto
+    private var currentIsFrontLens: Bool = false
     private var currentStereoOrientation: AVAudioSession.StereoOrientation = .landscapeRight
     private var biquad = HighPassBiquadState()
 
@@ -315,13 +358,39 @@ final class AudioManager {
         } catch {}
     }
 
-    /// Engages iPhone 11 Pro true 2-channel Stereo capture across built-in mic array.
-    func selectAllMicsAutoStereo() {
-        isAllMicsPreferred = true
-        guard let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else {
-            emitCurrentRoutes(hotPlugWarning: nil)
-            return
+    /// Applies the unified clean Mic Mode (Auto iPhone Camera / Stereo Full / Back / Front / External).
+    func applyMicMode(_ mode: MicModeOption, isFrontLens: Bool) {
+        stateLock.lock()
+        currentMicMode = mode
+        currentIsFrontLens = isFrontLens
+        stateLock.unlock()
+
+        configureSessionForActiveMicMode(notifyRefresh: true, hotPlugWarning: nil)
+    }
+
+    /// Updates active lens direction so `.auto` mode automatically switches Back ↔ Front mic like native iPhone Camera.
+    func updateActiveLens(isFrontLens: Bool) {
+        stateLock.lock()
+        let prev = currentIsFrontLens
+        let mode = currentMicMode
+        currentIsFrontLens = isFrontLens
+        stateLock.unlock()
+
+        if mode == .auto && prev != isFrontLens {
+            configureSessionForActiveMicMode(notifyRefresh: true, hotPlugWarning: nil)
         }
+    }
+
+    private func configureSessionForActiveMicMode(notifyRefresh: Bool, hotPlugWarning: String?) {
+        stateLock.lock()
+        let mode = currentMicMode
+        let isFront = currentIsFrontLens
+        let stereoOrient = currentStereoOrientation
+        stateLock.unlock()
+
+        let available = session.availableInputs ?? []
+        let builtIn = available.first(where: { $0.portType == .builtInMic })
+        let external = available.first(where: { $0.portType != .builtInMic })
 
         do {
             try session.setCategory(
@@ -330,83 +399,149 @@ final class AudioManager {
                 options: currentCategoryOptions()
             )
             try session.setPreferredSampleRate(48_000)
-            try session.setPreferredInput(builtIn)
 
-            // Prefer Back or Front dataSource that supports `.stereo` (Bottom mic on iPhone 11 Pro is mono!)
-            if let sources = builtIn.dataSources {
-                let stereoSources = sources.filter { $0.supportedPolarPatterns?.contains(.stereo) == true }
-                let chosen = stereoSources.first(where: { $0.orientation == .back })
-                    ?? stereoSources.first(where: { $0.orientation == .front })
-                    ?? stereoSources.first
+            switch mode {
+            case .auto:
+                if let ext = external {
+                    try session.setPreferredInput(ext)
+                    if session.maximumInputNumberOfChannels >= 2 {
+                        try? session.setPreferredInputNumberOfChannels(2)
+                    }
+                } else if let bi = builtIn {
+                    try session.setPreferredInput(bi)
+                    selectBuiltInDataSource(
+                        builtIn: bi,
+                        preferredOrientation: isFront ? .front : .back,
+                        preferStereo: true,
+                        stereoOrientation: stereoOrient
+                    )
+                }
 
-                if let ds = chosen {
-                    try ds.setPreferredPolarPattern(.stereo)
-                    try builtIn.setPreferredDataSource(ds)
-                    try session.setPreferredInputOrientation(currentStereoOrientation)
-                } else {
-                    try builtIn.setPreferredDataSource(nil)
+            case .stereoFull:
+                if let bi = builtIn {
+                    try session.setPreferredInput(bi)
+                    selectBuiltInDataSource(
+                        builtIn: bi,
+                        preferredOrientation: .back,
+                        preferStereo: true,
+                        stereoOrientation: stereoOrient
+                    )
+                }
+
+            case .backMic:
+                if let bi = builtIn {
+                    try session.setPreferredInput(bi)
+                    selectBuiltInDataSource(
+                        builtIn: bi,
+                        preferredOrientation: .back,
+                        preferStereo: true,
+                        stereoOrientation: stereoOrient
+                    )
+                }
+
+            case .frontMic:
+                if let bi = builtIn {
+                    try session.setPreferredInput(bi)
+                    selectBuiltInDataSource(
+                        builtIn: bi,
+                        preferredOrientation: .front,
+                        preferStereo: true,
+                        stereoOrientation: stereoOrient
+                    )
+                }
+
+            case .external:
+                if let ext = external {
+                    try session.setPreferredInput(ext)
+                    if session.maximumInputNumberOfChannels >= 2 {
+                        try? session.setPreferredInputNumberOfChannels(2)
+                    }
+                } else if let bi = builtIn {
+                    try session.setPreferredInput(bi)
+                    selectBuiltInDataSource(
+                        builtIn: bi,
+                        preferredOrientation: isFront ? .front : .back,
+                        preferStereo: true,
+                        stereoOrientation: stereoOrient
+                    )
                 }
             }
 
-            if session.maximumInputNumberOfChannels >= 2 {
-                try session.setPreferredInputNumberOfChannels(2)
-            }
             try session.setActive(true)
         } catch {
             // Best-effort fallback
         }
 
-        onAudioFormatNeedsRefresh?()
-        emitCurrentRoutes(hotPlugWarning: nil)
-    }
-
-    func selectInput(uid: String) {
-        isAllMicsPreferred = false
-        guard let port = session.availableInputs?.first(where: { $0.uid == uid }) else { return }
-        try? session.setPreferredInput(port)
-        if session.maximumInputNumberOfChannels >= 2 {
-            try? session.setPreferredInputNumberOfChannels(2)
+        updateHeadphoneStateAndMonitor()
+        if notifyRefresh {
+            onAudioFormatNeedsRefresh?()
         }
-        onAudioFormatNeedsRefresh?()
-        emitCurrentRoutes(hotPlugWarning: nil)
+        emitCurrentRoutes(hotPlugWarning: hotPlugWarning)
     }
 
-    func selectDataSource(id: Int) {
-        isAllMicsPreferred = false
-        guard let activeInput = session.currentRoute.inputs.first,
-              let ds = activeInput.dataSources?.first(where: { $0.dataSourceID.intValue == id }) else {
+    private func selectBuiltInDataSource(
+        builtIn: AVAudioSessionPortDescription,
+        preferredOrientation: AVAudioSession.Orientation,
+        preferStereo: Bool,
+        stereoOrientation: AVAudioSession.StereoOrientation
+    ) {
+        guard let sources = builtIn.dataSources, !sources.isEmpty else {
+            try? builtIn.setPreferredDataSource(nil)
             return
         }
-        try? activeInput.setPreferredDataSource(ds)
-        if ds.selectedPolarPattern == .stereo {
-            try? session.setPreferredInputOrientation(currentStereoOrientation)
-            if session.maximumInputNumberOfChannels >= 2 {
-                try? session.setPreferredInputNumberOfChannels(2)
-            }
-        }
-        onAudioFormatNeedsRefresh?()
-        emitCurrentRoutes(hotPlugWarning: nil)
-    }
 
-    func selectPolarPattern(rawValue: String) {
-        guard let activeInput = session.currentRoute.inputs.first,
-              let ds = activeInput.selectedDataSource ?? activeInput.dataSources?.first else {
-            return
-        }
-        let pattern = AVAudioSession.PolarPattern(rawValue: rawValue)
-        guard ds.supportedPolarPatterns?.contains(pattern) == true else { return }
+        let chosen = sources.first(where: { $0.orientation == preferredOrientation })
+            ?? sources.first(where: { $0.supportedPolarPatterns?.contains(.stereo) == true })
+            ?? sources.first
 
-        try? ds.setPreferredPolarPattern(pattern)
-        try? activeInput.setPreferredDataSource(ds)
-        if pattern == .stereo {
-            try? session.setPreferredInputOrientation(currentStereoOrientation)
+        guard let ds = chosen else { return }
+
+        if preferStereo, ds.supportedPolarPatterns?.contains(.stereo) == true {
+            try? ds.setPreferredPolarPattern(.stereo)
+            try? builtIn.setPreferredDataSource(ds)
+            try? session.setPreferredInputOrientation(stereoOrientation)
             if session.maximumInputNumberOfChannels >= 2 {
                 try? session.setPreferredInputNumberOfChannels(2)
             }
         } else {
+            if ds.supportedPolarPatterns?.contains(.cardioid) == true {
+                try? ds.setPreferredPolarPattern(.cardioid)
+            } else if ds.supportedPolarPatterns?.contains(.omnidirectional) == true {
+                try? ds.setPreferredPolarPattern(.omnidirectional)
+            }
+            try? builtIn.setPreferredDataSource(ds)
             try? session.setPreferredInputNumberOfChannels(1)
         }
-        onAudioFormatNeedsRefresh?()
+    }
+
+    /// Legacy compatibility wrappers routing into the simplified Mic Mode system.
+    func selectAllMicsAutoStereo() {
+        applyMicMode(.stereoFull, isFrontLens: currentIsFrontLens)
+    }
+
+    func selectInput(uid: String) {
+        guard let port = session.availableInputs?.first(where: { $0.uid == uid }) else { return }
+        if port.portType != .builtInMic {
+            applyMicMode(.external, isFrontLens: currentIsFrontLens)
+        } else {
+            applyMicMode(.auto, isFrontLens: currentIsFrontLens)
+        }
+    }
+
+    func selectDataSource(id: Int) {
+        guard let activeInput = session.currentRoute.inputs.first,
+              let ds = activeInput.dataSources?.first(where: { $0.dataSourceID.intValue == id }) else {
+            return
+        }
+        if ds.orientation == .front {
+            applyMicMode(.frontMic, isFrontLens: currentIsFrontLens)
+        } else {
+            applyMicMode(.backMic, isFrontLens: currentIsFrontLens)
+        }
+    }
+
+    func selectPolarPattern(rawValue: String) {
+        // Polar pattern menu removed in favor of simplified MicModeOption
         emitCurrentRoutes(hotPlugWarning: nil)
     }
 
@@ -499,16 +634,25 @@ final class AudioManager {
         let reasonValue = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
         let reason = reasonValue.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
 
-        var warning: String?
+        stateLock.lock()
+        let mode = currentMicMode
+        stateLock.unlock()
+
         if reason == .oldDeviceUnavailable {
-            if let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
-                try? session.setPreferredInput(builtIn)
-            }
-            warning = "Perangkat audio tercabut — otomatis beralih aman."
+            configureSessionForActiveMicMode(
+                notifyRefresh: true,
+                hotPlugWarning: "Perangkat audio tercabut — otomatis beralih aman."
+            )
+            return
+        }
+
+        if reason == .newDeviceAvailable && (mode == .auto || mode == .external) {
+            configureSessionForActiveMicMode(notifyRefresh: true, hotPlugWarning: nil)
+            return
         }
 
         updateHeadphoneStateAndMonitor()
-        emitCurrentRoutes(hotPlugWarning: warning)
+        emitCurrentRoutes(hotPlugWarning: nil)
     }
 
     private func emitCurrentRoutes(hotPlugWarning: String?) {
@@ -521,29 +665,43 @@ final class AudioManager {
             )
         }
 
+        stateLock.lock()
+        let mode = currentMicMode
+        let isFront = currentIsFrontLens
+        stateLock.unlock()
+
         let currentInput = session.currentRoute.inputs.first
         let activeDS = currentInput?.selectedDataSource
         let activePolar = activeDS?.selectedPolarPattern?.rawValue
         let isBuiltIn = (currentInput?.portType == .builtInMic)
         let outInfo = detectExternalHeadphoneOutput()
+        let externalInputName = inputs.first(where: \.isExternal)?.name
 
         let displayLabel: String
         let compactLabel: String
-        if isBuiltIn && isAllMicsPreferred {
-            let isStereo = (activePolar == AVAudioSession.PolarPattern.stereo.rawValue)
-            displayLabel = isStereo ? "All Mics (Stereo)" : "All Mics (Omni)"
-            compactLabel = "All Mics"
-        } else if isBuiltIn, let dsName = activeDS?.dataSourceName {
-            if let polar = activePolar, polar == AVAudioSession.PolarPattern.stereo.rawValue {
-                displayLabel = "iPhone Mic (\(dsName) • Stereo)"
-            } else {
-                displayLabel = "iPhone Mic (\(dsName))"
-            }
-            compactLabel = "\(dsName) Mic"
-        } else {
-            let rawName = currentInput?.portName ?? "iPhone Mic"
+        if !isBuiltIn, let rawName = currentInput?.portName {
             displayLabel = rawName
             compactLabel = rawName
+        } else {
+            switch mode {
+            case .auto:
+                let dir = activeDS?.dataSourceName ?? (isFront ? "Front" : "Back")
+                displayLabel = "Auto (\(dir) Stereo)"
+                compactLabel = "Auto (\(dir))"
+            case .stereoFull:
+                displayLabel = "Stereo Full (All Mics)"
+                compactLabel = "Stereo Full"
+            case .backMic:
+                displayLabel = "iPhone Mic (Back)"
+                compactLabel = "Back Mic"
+            case .frontMic:
+                displayLabel = "iPhone Mic (Front)"
+                compactLabel = "Front Mic"
+            case .external:
+                let dir = activeDS?.dataSourceName ?? "Auto"
+                displayLabel = "iPhone Mic (\(dir) • No Ext)"
+                compactLabel = "Auto (\(dir))"
+            }
         }
 
         let dataSources = (currentInput?.dataSources ?? []).map { ds in
@@ -561,9 +719,11 @@ final class AudioManager {
             inputs: inputs,
             activeDisplayName: displayLabel,
             compactDisplayName: compactLabel,
+            activeMicMode: mode,
+            externalInputName: externalInputName,
             dataSources: dataSources,
             selectedDataSourceID: activeDS?.dataSourceID.intValue,
-            isAllMicsMode: isBuiltIn && isAllMicsPreferred,
+            isAllMicsMode: isBuiltIn && mode == .stereoFull,
             supportedPolarPatterns: supportedPolars,
             selectedPolarPattern: activePolar,
             isHeadphoneOutputConnected: outInfo.connected,

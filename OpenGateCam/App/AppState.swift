@@ -139,6 +139,7 @@ private struct PersistedAppSettings: Codable {
 
     var audioGainTrimDB: Float
     var preferAllMicsAudio: Bool?
+    var micModeRaw: String?
 
     var viewfinderResolutionRaw: String
     var scopeTypeRaw: String
@@ -257,6 +258,8 @@ final class AppState: ObservableObject {
     @Published var autoExportToPhotos: Bool = false
 
     // MARK: - Audio Pro & Compact VU Meter
+    @Published var micMode: MicModeOption = .auto
+    @Published var externalAudioInputName: String?
     @Published var audioCodec: AudioCodecOption = .aac
     @Published var audioAutoLevel: Bool = true
     @Published var audioLowCut: AudioLowCutOption = .off
@@ -515,7 +518,8 @@ final class AppState: ObservableObject {
             gopLengthRaw: gopLength.rawValue,
             autoExportToPhotos: autoExportToPhotos,
             audioGainTrimDB: audioGainTrimDB,
-            preferAllMicsAudio: isAllMicsAudioMode,
+            preferAllMicsAudio: micMode == .stereoFull,
+            micModeRaw: micMode.rawValue,
             viewfinderResolutionRaw: viewfinderResolution.rawValue,
             scopeTypeRaw: scopeType.rawValue,
             showMonitorScope: showMonitorScope,
@@ -621,7 +625,14 @@ final class AppState: ObservableObject {
         autoExportToPhotos = saved.autoExportToPhotos
 
         audioGainTrimDB = saved.audioGainTrimDB
-        if let allMics = saved.preferAllMicsAudio { isAllMicsAudioMode = allMics }
+        if let rawMic = saved.micModeRaw, let parsedMic = MicModeOption(rawValue: rawMic) {
+            micMode = parsedMic
+        } else if saved.preferAllMicsAudio == true {
+            micMode = .stereoFull
+        } else {
+            micMode = .auto
+        }
+        isAllMicsAudioMode = (micMode == .stereoFull)
 
         if let vf = ViewfinderResolutionOption(rawValue: saved.viewfinderResolutionRaw) { viewfinderResolution = vf }
         if let st = ScopeType(rawValue: saved.scopeTypeRaw) { scopeType = st }
@@ -704,6 +715,7 @@ final class AppState: ObservableObject {
         audioManager.setLimiterEnabled(enableAudioLimiter)
         audioManager.setHeadphoneMonitorEnabled(enableHeadphoneMonitor)
         audioManager.setMixBackgroundMusicEnabled(mixBackgroundMusic)
+        audioManager.applyMicMode(micMode, isFrontLens: selectedLens.isFront)
         reconfigureCamera()
         syncPipelineRenderConfig()
         savePersistedSettings()
@@ -871,6 +883,7 @@ final class AppState: ObservableObject {
                 self.audioInputs = snapshot.inputs
                 self.activeAudioInputName = snapshot.activeDisplayName
                 self.compactAudioInputName = snapshot.compactDisplayName
+                self.externalAudioInputName = snapshot.externalInputName
                 self.audioDataSources = snapshot.dataSources
                 self.selectedAudioDataSourceID = snapshot.selectedDataSourceID
                 self.isAllMicsAudioMode = snapshot.isAllMicsMode
@@ -944,9 +957,7 @@ final class AppState: ObservableObject {
         audioManager.setLimiterEnabled(enableAudioLimiter)
         audioManager.setHeadphoneMonitorEnabled(enableHeadphoneMonitor)
         audioManager.setMixBackgroundMusicEnabled(mixBackgroundMusic)
-        if isAllMicsAudioMode {
-            audioManager.selectAllMicsAutoStereo()
-        }
+        audioManager.applyMicMode(micMode, isFrontLens: selectedLens.isFront)
         externalMonitorManager.startObserving(pipeline: metalPipeline)
         gyroEISController.setInterfaceOrientation(orient)
         gyroEISController.startUpdates()
@@ -996,7 +1007,7 @@ final class AppState: ObservableObject {
     }
 
     func resumeMainSessionAfterSpecialMode() {
-        audioManager.refreshRoutes()
+        audioManager.applyMicMode(micMode, isFrontLens: selectedLens.isFront)
         gyroEISController.startUpdates()
         cameraEngine.resumeSessionIfConfigured()
         refreshMediaLibrary()
@@ -1101,6 +1112,7 @@ final class AppState: ObservableObject {
         syncDigitalZoomFactor()
 
         lensCalibration = GCSVLogger.calibration(for: snapshot.lens)
+        audioManager.updateActiveLens(isFrontLens: snapshot.lens.isFront)
         metalPipeline.resetTemporalHistory()
         syncPipelineRenderConfig()
         refreshClipAndStorageInfo()
@@ -1713,7 +1725,13 @@ final class AppState: ObservableObject {
         refreshClipAndStorageInfo()
     }
 
-    func selectAllMicsAudio() { audioManager.selectAllMicsAutoStereo() }
+    func setMicMode(_ mode: MicModeOption) {
+        micMode = mode
+        isAllMicsAudioMode = (mode == .stereoFull)
+        audioManager.applyMicMode(mode, isFrontLens: selectedLens.isFront)
+    }
+
+    func selectAllMicsAudio() { setMicMode(.stereoFull) }
     func selectAudioInput(uid: String) { audioManager.selectInput(uid: uid) }
     func selectAudioDataSource(id: Int) { audioManager.selectDataSource(id: id) }
     func selectAudioPolarPattern(rawValue: String) { audioManager.selectPolarPattern(rawValue: rawValue) }
@@ -2234,11 +2252,11 @@ final class AppState: ObservableObject {
     }
 
     static var appShortVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.1"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.6.0"
     }
 
     static var appBuildNumber: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "18"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "19"
     }
 
     static var appVersionDisplay: String {

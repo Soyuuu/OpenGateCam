@@ -655,81 +655,45 @@ struct SettingsSheetView: View {
 
     private var audioTab: some View {
         Form {
-            Section("Input Route (All Mics Stereo / Lightning / USB / BT)") {
+            Section("Microphone Mode") {
                 HStack {
                     Text("Active Mic")
                     Spacer()
-                    Text(appState.activeAudioInputName).foregroundColor(.orange)
+                    Text(appState.activeAudioInputName)
+                        .foregroundColor(.orange)
+                        .lineLimit(1)
                 }
 
-                // Multi-Mic Auto Stereo / Omni option across built-in iPhone 11 Pro mic array
-                Button {
-                    appState.selectAllMicsAudio()
-                } label: {
+                if let extName = appState.externalAudioInputName {
                     HStack {
-                        Image(systemName: "waveform.circle.fill")
+                        Label("Mic Eksternal Terdeteksi", systemImage: "cable.connector")
                             .foregroundColor(.cyan)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("All Built-In Mics (Auto Stereo / Omni)")
-                                .foregroundColor(.primary)
-                            Text("Menggabungkan array mikrofon iPhone 11 Pro menjadi stereo landscape")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        }
                         Spacer()
-                        if appState.isAllMicsAudioMode {
-                            Image(systemName: "checkmark.circle.fill").foregroundColor(.cyan)
-                        }
+                        Text(extName)
+                            .font(.caption)
+                            .foregroundColor(.green)
                     }
                 }
 
-                ForEach(appState.audioInputs) { input in
+                ForEach(MicModeOption.allCases) { mode in
                     Button {
-                        appState.selectAudioInput(uid: input.id)
+                        appState.setMicMode(mode)
                     } label: {
-                        HStack {
-                            Image(systemName: input.isExternal ? "cable.connector" : "iphone")
-                                .foregroundColor(input.isExternal ? .cyan : .white)
-                            VStack(alignment: .leading) {
-                                Text(input.name).foregroundColor(.primary)
-                                Text(input.portType).font(.caption2).foregroundColor(.secondary)
+                        HStack(spacing: 10) {
+                            Image(systemName: iconForMicMode(mode))
+                                .foregroundColor(appState.micMode == mode ? .cyan : .secondary)
+                                .frame(width: 22)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(mode.label)
+                                    .foregroundColor(.primary)
+                                Text(mode.subtitle)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
                             }
                             Spacer()
-                            if !appState.isAllMicsAudioMode &&
-                               appState.activeAudioInputName.localizedCaseInsensitiveContains(input.name) {
-                                Image(systemName: "checkmark").foregroundColor(.orange)
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !appState.audioDataSources.isEmpty {
-                Section("Built-In Mic Position & Polar Pattern") {
-                    ForEach(appState.audioDataSources) { ds in
-                        Button {
-                            appState.selectAudioDataSource(id: ds.id)
-                        } label: {
-                            HStack {
-                                Text(ds.name).foregroundColor(.primary)
-                                if let polar = ds.polarPattern {
-                                    Text("(\(polar))").font(.caption).foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                if !appState.isAllMicsAudioMode && appState.selectedAudioDataSourceID == ds.id {
-                                    Image(systemName: "checkmark").foregroundColor(.orange)
-                                }
-                            }
-                        }
-                    }
-
-                    if !appState.supportedPolarPatterns.isEmpty {
-                        Picker("Polar Pattern", selection: Binding(
-                            get: { appState.selectedPolarPattern ?? appState.supportedPolarPatterns.first ?? "" },
-                            set: { appState.selectAudioPolarPattern(rawValue: $0) }
-                        )) {
-                            ForEach(appState.supportedPolarPatterns, id: \.self) { pattern in
-                                Text(pattern).tag(pattern)
+                            if appState.micMode == mode {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundColor(.cyan)
                             }
                         }
                     }
@@ -815,6 +779,16 @@ struct SettingsSheetView: View {
                     Text("48.0 kHz").font(.system(.body, design: .monospaced)).foregroundColor(.secondary)
                 }
             }
+        }
+    }
+
+    private func iconForMicMode(_ mode: MicModeOption) -> String {
+        switch mode {
+        case .auto: return "sparkles"
+        case .stereoFull: return "waveform.circle.fill"
+        case .backMic: return "iphone.rear.camera"
+        case .frontMic: return "person.wave.2.fill"
+        case .external: return "cable.connector"
         }
     }
 

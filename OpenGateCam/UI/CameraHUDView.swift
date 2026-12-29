@@ -1517,29 +1517,29 @@ struct CameraHUDView: View {
         }
     }
 
-    // MARK: Panel 11 — Audio Input Quick Picker (Includes All Mics Stereo/Omni)
+    // MARK: Panel 11 — Simplified Mic Mode Quick Picker (Auto / Stereo Full / Back / Front / Ext)
 
     private var audioQuickRightPanel: some View {
-        VStack(spacing: 6) {
-            Text("AUDIO IN")
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
+        VStack(spacing: 5) {
+            Text("MIC MODE")
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                 .foregroundColor(.white.opacity(0.6))
 
-            panelChip(
-                title: "ALL MICS",
-                isSelected: appState.isAllMicsAudioMode,
-                activeColor: .cyan
-            ) {
-                appState.selectAllMicsAudio()
-            }
-
-            ForEach(appState.audioInputs) { input in
-                let isSel = !appState.isAllMicsAudioMode &&
-                    appState.activeAudioInputName.localizedCaseInsensitiveContains(input.name)
-                panelChip(title: input.name, isSelected: isSel, activeColor: bmBlue) {
-                    appState.selectAudioInput(uid: input.id)
+            ForEach(MicModeOption.allCases) { mode in
+                panelChip(
+                    title: mode.shortLabel,
+                    isSelected: appState.micMode == mode,
+                    activeColor: mode == .auto ? .cyan : bmBlue
+                ) {
+                    appState.setMicMode(mode)
                 }
             }
+
+            Text(appState.compactAudioInputName)
+                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                .foregroundColor(.white.opacity(0.72))
+                .lineLimit(1)
+                .frame(maxWidth: 96)
         }
     }
 
@@ -1681,7 +1681,7 @@ struct CameraHUDView: View {
 
             proModeCardButton(
                 title: "MULTI-CAM",
-                subtitle: "1440×1080 4:3 Dual",
+                subtitle: "4:3 OG / 16:9 Stab • PiP",
                 icon: "rectangle.split.2x1.fill",
                 tint: .cyan
             ) {
