@@ -25,6 +25,12 @@ jobs:
       - name: Generate Xcode Project
         run: xcodegen generate
 
+      - name: Ensure Metal Toolchain (Xcode 26+)
+        run: |
+          if ! xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
       - name: Build Unsigned App
         run: |
           set -o pipefail
