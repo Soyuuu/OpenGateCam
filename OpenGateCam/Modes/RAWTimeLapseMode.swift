@@ -92,6 +92,10 @@ final class RAWTimeLapseEngine: NSObject, ObservableObject {
 
             let hasRAW = !self.photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
             DispatchQueue.main.async {
+                if let conn = self.previewLayer.connection {
+                    let angle = CameraEngine.rotationAngle(for: orient, isFront: lens.isFront)
+                    if conn.isVideoRotationAngleSupported(angle) { conn.videoRotationAngle = angle }
+                }
                 self.rawAvailable = hasRAW
                 if hasRAW {
                     self.errorMessage = nil

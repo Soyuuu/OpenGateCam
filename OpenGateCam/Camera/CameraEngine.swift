@@ -440,10 +440,16 @@ final class CameraEngine: NSObject {
         }
     }
 
-    func stopSession() {
+    func stopSession(completion: (() -> Void)? = nil) {
         sessionQueue.async { [weak self] in
-            guard let self, self.session.isRunning else { return }
-            self.session.stopRunning()
+            guard let self else {
+                DispatchQueue.main.async { completion?() }
+                return
+            }
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
+            DispatchQueue.main.async { completion?() }
         }
     }
 

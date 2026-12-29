@@ -43,15 +43,49 @@ enum MultiCamPairOption: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+// MARK: - Multi-Cam White Balance Mode
+
+enum MultiCamWBMode: String, CaseIterable, Identifiable, Sendable {
+    case syncAuto   // Cam A auto WB, Cam B continuously mirrors Cam A's exact Kelvin & Tint
+    case k3200
+    case k4500
+    case k5600
+    case k6500
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .syncAuto: return "WB SYNC"
+        case .k3200: return "3200K"
+        case .k4500: return "4500K"
+        case .k5600: return "5600K"
+        case .k6500: return "6500K"
+        }
+    }
+
+    var fixedKelvin: Float? {
+        switch self {
+        case .syncAuto: return nil
+        case .k3200: return 3200
+        case .k4500: return 4500
+        case .k5600: return 5600
+        case .k6500: return 6500
+        }
+    }
+}
+
 // MARK: - Multi-Cam Open Gate 1440x1080 (4:3) Dual-File Engine
 
 final class MultiCamOpenGateEngine: NSObject, ObservableObject {
     @Published var selectedPair: MultiCamPairOption = .wideAndTele
     @Published var targetFPS: Double = 24.0
+    @Published var wbMode: MultiCamWBMode = .syncAuto
+    @Published var liveSyncedKelvin: Int = 5000
     @Published var isRunning: Bool = false
     @Published var isRecording: Bool = false
     @Published var recordingDuration: TimeInterval = 0
-    @Published var statusMessage: String = "Siap rekam 2 lensa 1440×1080 (4:3)"
+    @Published var statusMessage: String = "Menyiapkan 2 lensa 1440×1080 (4:3)..."
     @Published var errorMessage: String?
 
     let session = AVCaptureMultiCamSession()
@@ -63,9 +97,15 @@ final class MultiCamOpenGateEngine: NSObject, ObservableObject {
     private let outputQueueB = DispatchQueue(label: "com.opengatecam.multicam.outB", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "com.opengatecam.multicam.audio", qos: .userInitiated)
 
+    private var deviceA: AVCaptureDevice?
+    private var deviceB: AVCaptureDevice?
     private var videoOutputA = AVCaptureVideoDataOutput()
     private var videoOutputB = AVCaptureVideoDataOutput()
     private var audioOutput = AVCaptureAudioDataOutput()
+    private var previewConnA: AVCaptureConnection?
+    private var previewConnB: AVCaptureConnection?
+    private var videoConnA: AVCaptureConnection?
+    private var videoConnB: AVCaptureConnection?
 
     private let writerLock = NSLock()
     private var writerA: AVAssetWriter?
@@ -79,8 +119,10 @@ final class MultiCamOpenGateEngine: NSObject, ObservableObject {
 
     private var isWritingFlag = false
     private var recordingTimer: Timer?
+    private var wbSyncTimer: Timer?
     private var recordingStartDate: Date?
     private var clipBaseName: String = ""
+    private var orientationObserver: NSObjectProtocol?
 
     private let clipStore: ClipStore
 
@@ -92,6 +134,20 @@ final class MultiCamOpenGateEngine: NSObject, ObservableObject {
         previewLayerB.setSessionWithNoConnection(session)
         previewLayerA.videoGravity = .resizeAspect
         previewLayerB.videoGravity = .resizeAspect
+
+        orientationObserver = NotificationCenter.default.addObserver(
+            forName: UIDevice.orientationDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.applyCurrentOrientationsOnMain()
+        }
+    }
+
+    deinit {
+        if let obs = orientationObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     func start() {
@@ -104,15 +160,20 @@ final class MultiCamOpenGateEngine: NSObject, ObservableObject {
         configureAndStart(pair: selectedPair, fps: targetFPS)
     }
 
-    func stop() {
+    func stop(completion: (() -> Void)? = nil) {
+        stopWBSyncTimer()
         if isRecording { stopRecording() }
         sessionQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self else {
+                DispatchQueue.main.async { completion?() }
+                return
+            }
             if self.session.isRunning {
                 self.session.stopRunning()
             }
             DispatchQueue.main.async {
                 self.isRunning = false
+                completion?()
             }
         }
     }
@@ -129,12 +190,58 @@ final class MultiCamOpenGateEngine: NSObject, ObservableObject {
         configureAndStart(pair: selectedPair, fps: fps)
     }
 
+    func selectWBMode(_ mode: MultiCamWBMode) {
+        wbMode = mode
+        applyWhiteBalancePolicy(mode: mode)
+    }
+
+    func cycleWBMode() {
+        let all = MultiCamWBMode.allCases
+        if let idx = all.firstIndex(of: wbMode) {
+            selectWBMode(all[(idx + 1) % all.count])
+        }
+    }
+
+    /// Re-applies exact landscape `videoRotationAngle` on Main Thread so iOS never resets preview layers to portrait (`-90°`).
+    func applyCurrentOrientationsOnMain() {
+        let orientation = Self.currentLandscapeOrientation()
+        let isBFront = (selectedPair == .backAndFront)
+        let angleA = CameraEngine.rotationAngle(for: orientation, isFront: false)
+        let angleB = CameraEngine.rotationAngle(for: orientation, isFront: isBFront)
+
+        if let pA = previewConnA, pA.isVideoRotationAngleSupported(angleA) {
+            pA.videoRotationAngle = angleA
+        }
+        if let pB = previewConnB {
+            if pB.isVideoRotationAngleSupported(angleB) {
+                pB.videoRotationAngle = angleB
+            }
+            if pB.isVideoMirroringSupported {
+                pB.automaticallyAdjustsVideoMirroring = false
+                pB.isVideoMirrored = isBFront
+            }
+        }
+
+        if !isRecording {
+            sessionQueue.async { [weak self] in
+                guard let self else { return }
+                if let cA = self.videoConnA, cA.isVideoRotationAngleSupported(angleA) {
+                    cA.videoRotationAngle = angleA
+                }
+                if let cB = self.videoConnB, cB.isVideoRotationAngleSupported(angleB) {
+                    cB.videoRotationAngle = angleB
+                }
+            }
+        }
+    }
+
     private func configureAndStart(pair: MultiCamPairOption, fps: Double) {
         let orientation = Self.currentLandscapeOrientation()
+        let activeWB = wbMode
+
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            let wasRunning = self.session.isRunning
-            if wasRunning { self.session.stopRunning() }
+            if self.session.isRunning { self.session.stopRunning() }
 
             self.session.beginConfiguration()
             for conn in self.session.connections { self.session.removeConnection(conn) }
@@ -156,6 +263,9 @@ final class MultiCamOpenGateEngine: NSObject, ObservableObject {
                 }
                 return
             }
+
+            self.deviceA = devA
+            self.deviceB = devB
 
             self.session.addInputWithNoConnections(inputA)
             self.session.addInputWithNoConnections(inputB)
@@ -187,26 +297,43 @@ final class MultiCamOpenGateEngine: NSObject, ObservableObject {
             self.videoOutputA = outA
             self.videoOutputB = outB
 
+            let angleA = CameraEngine.rotationAngle(for: orientation, isFront: devA.position == .front)
+            let angleB = CameraEngine.rotationAngle(for: orientation, isFront: devB.position == .front)
+
+            var createdPrevA: AVCaptureConnection?
+            var createdPrevB: AVCaptureConnection?
+
             if let portA = inputA.ports(for: .video, sourceDeviceType: devA.deviceType, sourceDevicePosition: devA.position).first {
                 let connA = AVCaptureConnection(inputPorts: [portA], output: outA)
-                let angleA = CameraEngine.rotationAngle(for: orientation, isFront: devA.position == .front)
                 if connA.isVideoRotationAngleSupported(angleA) { connA.videoRotationAngle = angleA }
-                if self.session.canAddConnection(connA) { self.session.addConnection(connA) }
+                if self.session.canAddConnection(connA) {
+                    self.session.addConnection(connA)
+                    self.videoConnA = connA
+                }
 
-                let prevConnA = AVCaptureConnection(inputPort: portA, videoPreviewLayer: self.previewLayerA)
-                if prevConnA.isVideoRotationAngleSupported(angleA) { prevConnA.videoRotationAngle = angleA }
-                if self.session.canAddConnection(prevConnA) { self.session.addConnection(prevConnA) }
+                let pA = AVCaptureConnection(inputPort: portA, videoPreviewLayer: self.previewLayerA)
+                if pA.isVideoRotationAngleSupported(angleA) { pA.videoRotationAngle = angleA }
+                if self.session.canAddConnection(pA) {
+                    self.session.addConnection(pA)
+                    createdPrevA = pA
+                }
             }
 
             if let portB = inputB.ports(for: .video, sourceDeviceType: devB.deviceType, sourceDevicePosition: devB.position).first {
                 let connB = AVCaptureConnection(inputPorts: [portB], output: outB)
-                let angleB = CameraEngine.rotationAngle(for: orientation, isFront: devB.position == .front)
                 if connB.isVideoRotationAngleSupported(angleB) { connB.videoRotationAngle = angleB }
-                if self.session.canAddConnection(connB) { self.session.addConnection(connB) }
+                if connB.isVideoMirroringSupported { connB.isVideoMirrored = false }
+                if self.session.canAddConnection(connB) {
+                    self.session.addConnection(connB)
+                    self.videoConnB = connB
+                }
 
-                let prevConnB = AVCaptureConnection(inputPort: portB, videoPreviewLayer: self.previewLayerB)
-                if prevConnB.isVideoRotationAngleSupported(angleB) { prevConnB.videoRotationAngle = angleB }
-                if self.session.canAddConnection(prevConnB) { self.session.addConnection(prevConnB) }
+                let pB = AVCaptureConnection(inputPort: portB, videoPreviewLayer: self.previewLayerB)
+                if pB.isVideoRotationAngleSupported(angleB) { pB.videoRotationAngle = angleB }
+                if self.session.canAddConnection(pB) {
+                    self.session.addConnection(pB)
+                    createdPrevB = pB
+                }
             }
 
             // Audio Input + Output (attached to Cam A recording)
@@ -230,11 +357,98 @@ final class MultiCamOpenGateEngine: NSObject, ObservableObject {
             self.session.startRunning()
 
             DispatchQueue.main.async {
+                self.previewConnA = createdPrevA
+                self.previewConnB = createdPrevB
+                self.applyCurrentOrientationsOnMain()
                 self.errorMessage = nil
                 self.isRunning = self.session.isRunning
                 self.statusMessage = "Dual 4:3 Open Gate • A:\(dimA.width)×\(dimA.height) | B:\(dimB.width)×\(dimB.height) → 1440×1080"
+                self.applyWhiteBalancePolicy(mode: activeWB)
+                self.startWBSyncTimer()
             }
         }
+    }
+
+    // MARK: - Live White Balance Sync & Lock (Cam A <-> Cam B Identical Kelvin & Tint)
+
+    private func startWBSyncTimer() {
+        stopWBSyncTimer()
+        wbSyncTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
+            guard let self, self.isRunning, !self.isRecording, self.wbMode == .syncAuto else { return }
+            self.syncCamBToCamAWhiteBalance()
+        }
+    }
+
+    private func stopWBSyncTimer() {
+        wbSyncTimer?.invalidate()
+        wbSyncTimer = nil
+    }
+
+    private func applyWhiteBalancePolicy(mode: MultiCamWBMode) {
+        sessionQueue.async { [weak self] in
+            guard let self, let devA = self.deviceA, let devB = self.deviceB else { return }
+            if let fixedK = mode.fixedKelvin {
+                Self.lockDeviceWB(devA, kelvin: fixedK, tint: 0)
+                Self.lockDeviceWB(devB, kelvin: fixedK, tint: 0)
+                DispatchQueue.main.async {
+                    self.liveSyncedKelvin = Int(fixedK)
+                }
+            } else {
+                // Cam A runs AWB, Cam B mirrors Cam A's live Kelvin + Tint!
+                do {
+                    try devA.lockForConfiguration()
+                    if devA.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                        devA.whiteBalanceMode = .continuousAutoWhiteBalance
+                    }
+                    devA.unlockForConfiguration()
+                } catch {}
+                let wbA = ManualControls.kelvinAndTint(from: devA)
+                Self.lockDeviceWB(devB, kelvin: wbA.kelvin, tint: wbA.tint)
+                DispatchQueue.main.async {
+                    self.liveSyncedKelvin = Int(wbA.kelvin.rounded())
+                }
+            }
+        }
+    }
+
+    private func syncCamBToCamAWhiteBalance() {
+        sessionQueue.async { [weak self] in
+            guard let self, let devA = self.deviceA, let devB = self.deviceB else { return }
+            let wbA = ManualControls.kelvinAndTint(from: devA)
+            Self.lockDeviceWB(devB, kelvin: wbA.kelvin, tint: wbA.tint)
+            DispatchQueue.main.async {
+                self.liveSyncedKelvin = Int(wbA.kelvin.rounded())
+            }
+        }
+    }
+
+    private func lockBothWBsForRecording() {
+        sessionQueue.async { [weak self] in
+            guard let self, let devA = self.deviceA, let devB = self.deviceB else { return }
+            let wbA = ManualControls.kelvinAndTint(from: devA)
+            Self.lockDeviceWB(devA, kelvin: wbA.kelvin, tint: wbA.tint)
+            Self.lockDeviceWB(devB, kelvin: wbA.kelvin, tint: wbA.tint)
+        }
+    }
+
+    private static func lockDeviceWB(_ device: AVCaptureDevice, kelvin: Float, tint: Float) {
+        guard device.isWhiteBalanceModeSupported(.locked) else { return }
+        let tempAndTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(
+            temperature: min(max(kelvin, 2000), 10000),
+            tint: min(max(tint, -150), 150)
+        )
+        let rawGains = device.deviceWhiteBalanceGains(for: tempAndTint)
+        let maxG = max(1.0, device.maxWhiteBalanceGain - 0.001)
+        let clamped = AVCaptureDevice.WhiteBalanceGains(
+            redGain: min(max(rawGains.redGain, 1.0), maxG),
+            greenGain: min(max(rawGains.greenGain, 1.0), maxG),
+            blueGain: min(max(rawGains.blueGain, 1.0), maxG)
+        )
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            device.setWhiteBalanceModeLocked(with: clamped, completionHandler: nil)
+        } catch {}
     }
 
     private static func configureMultiCam4by3Format(
@@ -249,7 +463,6 @@ final class MultiCamOpenGateEngine: NSObject, ObservableObject {
             return abs(aspect - (4.0 / 3.0)) < 0.03
         }
         let pool = formats4by3.isEmpty ? multiCamFormats : formats4by3
-        // Prefer ~1920x1440 or 1440x1080 (avoid 4K in multi-cam to stay cool & within 4 GB RAM)
         let chosen = pool.sorted { lhs, rhs in
             let dl = CMVideoFormatDescriptionGetDimensions(lhs.formatDescription)
             let dr = CMVideoFormatDescriptionGetDimensions(rhs.formatDescription)
@@ -288,6 +501,9 @@ final class MultiCamOpenGateEngine: NSObject, ObservableObject {
 
     private func startRecording() {
         guard isRunning, !isRecording else { return }
+
+        // Lock both cameras to identical synced WB during recording so neither lens drifts mid-take!
+        lockBothWBsForRecording()
 
         let base = clipStore.allocateNextClip(container: .mov).baseName
         clipBaseName = base
@@ -363,6 +579,9 @@ final class MultiCamOpenGateEngine: NSObject, ObservableObject {
         recordingStartDate = nil
         isRecording = false
 
+        // Restore live WB sync policy after take finishes
+        applyWhiteBalancePolicy(mode: wbMode)
+
         writerLock.lock()
         isWritingFlag = false
         let wA = writerA; let vA = videoInputA; let aA = audioInputA; let didA = startedA
@@ -433,31 +652,36 @@ extension MultiCamOpenGateEngine: AVCaptureVideoDataOutputSampleBufferDelegate, 
     }
 }
 
-// MARK: - Preview Layer SwiftUI Wrapper
+// MARK: - Preview Layer SwiftUI Wrapper (Triggers Rotation Re-Sync on Layout!)
 
 struct PreviewLayerHostView: UIViewRepresentable {
     let previewLayer: AVCaptureVideoPreviewLayer
+    var onLayout: (() -> Void)? = nil
 
     func makeUIView(context: Context) -> LayerContainerView {
         let view = LayerContainerView()
         view.backgroundColor = .black
         view.hostedLayer = previewLayer
+        view.onLayout = onLayout
         view.layer.addSublayer(previewLayer)
         return view
     }
 
     func updateUIView(_ uiView: LayerContainerView, context: Context) {
+        uiView.onLayout = onLayout
         uiView.setNeedsLayout()
     }
 
     final class LayerContainerView: UIView {
         weak var hostedLayer: CALayer?
+        var onLayout: (() -> Void)?
         override func layoutSubviews() {
             super.layoutSubviews()
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             hostedLayer?.frame = bounds
             CATransaction.commit()
+            onLayout?()
         }
     }
 }
@@ -479,10 +703,11 @@ struct MultiCamOpenGateView: View {
 
             VStack(spacing: 8) {
                 // Top Bar
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button {
-                        engine.stop()
-                        onClose()
+                        engine.stop {
+                            onClose()
+                        }
                     } label: {
                         Label("Back", systemImage: "chevron.left")
                             .font(.system(size: 12, weight: .bold))
@@ -494,8 +719,8 @@ struct MultiCamOpenGateView: View {
                     }
                     .disabled(engine.isRecording)
 
-                    Text("MULTI-CAM OPEN GATE 1440×1080 (4:3)")
-                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                    Text("MULTI-CAM 4:3")
+                        .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
                         .foregroundColor(.cyan)
 
                     Spacer()
@@ -507,9 +732,9 @@ struct MultiCamOpenGateView: View {
                                 engine.switchPair(pair)
                             } label: {
                                 Text(pair.shortLabel)
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                     .foregroundColor(engine.selectedPair == pair ? .black : .white)
-                                    .padding(.horizontal, 8)
+                                    .padding(.horizontal, 7)
                                     .padding(.vertical, 5)
                                     .background(engine.selectedPair == pair ? Color.cyan : Color.white.opacity(0.12))
                                     .clipShape(RoundedRectangle(cornerRadius: 5))
@@ -518,14 +743,28 @@ struct MultiCamOpenGateView: View {
                         }
                     }
 
+                    // Synced WB Selector (WB SYNC / 3200K / 4500K / 5600K / 6500K)
+                    Button {
+                        engine.cycleWBMode()
+                    } label: {
+                        Text(engine.wbMode == .syncAuto ? "WB SYNC \(engine.liveSyncedKelvin)K" : "WB \(engine.wbMode.shortLabel)")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 5)
+                            .background(Color.yellow)
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                    .disabled(engine.isRecording)
+
                     // 24 / 30 FPS Toggle
                     Button {
                         engine.switchFPS(engine.targetFPS < 27 ? 30.0 : 24.0)
                     } label: {
-                        Text("\(Int(engine.targetFPS)) FPS")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        Text("\(Int(engine.targetFPS))P")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .foregroundColor(.white)
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, 7)
                             .padding(.vertical, 5)
                             .background(Color.blue)
                             .clipShape(RoundedRectangle(cornerRadius: 5))
@@ -535,11 +774,14 @@ struct MultiCamOpenGateView: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 6)
 
-                // Dual Side-by-Side 4:3 Viewfinders
+                // Dual Side-by-Side 4:3 Landscape Viewfinders
                 HStack(spacing: 8) {
                     ZStack(alignment: .topLeading) {
-                        PreviewLayerHostView(previewLayer: engine.previewLayerA)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        PreviewLayerHostView(previewLayer: engine.previewLayerA) {
+                            engine.applyCurrentOrientationsOnMain()
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+
                         Text(engine.selectedPair.camAType.2)
                             .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
                             .foregroundColor(.black)
@@ -551,8 +793,11 @@ struct MultiCamOpenGateView: View {
                     }
 
                     ZStack(alignment: .topLeading) {
-                        PreviewLayerHostView(previewLayer: engine.previewLayerB)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        PreviewLayerHostView(previewLayer: engine.previewLayerB) {
+                            engine.applyCurrentOrientationsOnMain()
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+
                         Text(engine.selectedPair.camBType.2)
                             .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
                             .foregroundColor(.black)

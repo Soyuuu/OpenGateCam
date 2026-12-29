@@ -983,14 +983,16 @@ final class AppState: ObservableObject {
         }
     }
 
-    func pauseMainSessionForSpecialMode() {
+    func pauseMainSessionForSpecialMode(completion: (() -> Void)? = nil) {
         guard !isRecording else { return }
         if torchLevel > 0.0 {
             torchLevel = 0.0
             cameraEngine.setTorchLevel(0.0)
         }
-        cameraEngine.stopSession()
         gyroEISController.stopUpdates()
+        cameraEngine.stopSession {
+            completion?()
+        }
     }
 
     func resumeMainSessionAfterSpecialMode() {
@@ -2232,11 +2234,11 @@ final class AppState: ObservableObject {
     }
 
     static var appShortVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.1"
     }
 
     static var appBuildNumber: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "17"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "18"
     }
 
     static var appVersionDisplay: String {

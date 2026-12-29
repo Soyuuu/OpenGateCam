@@ -1746,8 +1746,9 @@ struct CameraHUDView: View {
     private func launchProMode(_ mode: DedicatedProMode) {
         guard !appState.isRecording else { return }
         activePanel = nil
-        appState.pauseMainSessionForSpecialMode()
-        presentedProMode = mode
+        appState.pauseMainSessionForSpecialMode {
+            presentedProMode = mode
+        }
     }
 
     private func panelChip(
