@@ -44,17 +44,39 @@ struct CameraHUDView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
+            // Isolated hardware capture listener (Volume / Bluetooth / AirPods) — zero hit-testing interference!
+            Color.clear
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+                .modifier(
+                    HardwareCaptureTriggerModifier(
+                        isEnabled: appState.enableVolumeButtonRecord && presentedSettingsTab == nil && !showMediaBrowser
+                    ) {
+                        appState.toggleRecording()
+                    }
+                )
+
             if appState.permissionState == .denied {
                 permissionDeniedOverlay
             } else {
                 HStack(spacing: 0) {
                     viewfinderPane
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+                        .zIndex(0)
 
                     rightToolStrip
+                        .zIndex(10)
+
                     rightNavigationSidebar
+                        .zIndex(20)
                 }
-                .ignoresSafeArea(.container, edges: [.trailing, .top, .bottom])
+                .ignoresSafeArea(.container, edges: [.top, .bottom])
+            }
+
+            if appState.isOLEDDimmed {
+                oledDimmerOverlay
+                    .zIndex(999)
             }
         }
         .sheet(item: $presentedSettingsTab) { tab in
@@ -65,14 +87,6 @@ struct CameraHUDView: View {
             MediaBrowserView(appState: appState)
                 .preferredColorScheme(.dark)
         }
-        .overlay {
-            if appState.isOLEDDimmed {
-                oledDimmerOverlay
-            }
-        }
-        .modifier(HardwareCaptureTriggerModifier(isEnabled: appState.enableVolumeButtonRecord) {
-            appState.toggleRecording()
-        })
     }
 
     // MARK: - Main Viewfinder Pane
@@ -1866,15 +1880,16 @@ struct CameraHUDView: View {
                 Image(systemName: systemImage)
                     .font(.system(size: 20, weight: .light))
                     .foregroundColor(isActive ? bmBlue : .white.opacity(0.9))
-                    .frame(width: 38, height: 32)
+                    .frame(width: 42, height: 36)
 
                 if let badge = badgeText {
                     Text(badge)
                         .font(.system(size: 8, weight: .heavy, design: .monospaced))
                         .foregroundColor(isActive ? bmBlue : .white)
-                        .offset(x: 2, y: 1)
+                        .offset(x: 0, y: 1)
                 }
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -1891,8 +1906,8 @@ struct CameraHUDView: View {
             Spacer()
         }
         .padding(.horizontal, 4)
-        .frame(width: 60)
-        .background(Color(red: 0.025, green: 0.03, blue: 0.045))
+        .frame(width: 62)
+        .background(Color(red: 0.025, green: 0.03, blue: 0.045).ignoresSafeArea(edges: [.trailing, .top, .bottom]))
     }
 
     private func sidebarNavButton(title: String, icon: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
@@ -1902,9 +1917,10 @@ struct CameraHUDView: View {
                 Text(title).font(.system(size: 9, weight: .medium))
             }
             .foregroundColor(isSelected ? bmBlue : .white.opacity(0.82))
-            .frame(width: 50, height: 52)
-            .background(isSelected ? Color(red: 0.07, green: 0.14, blue: 0.24) : Color.clear)
+            .frame(width: 54, height: 54)
+            .background(isSelected ? Color(red: 0.07, green: 0.14, blue: 0.24) : Color.white.opacity(0.001))
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
