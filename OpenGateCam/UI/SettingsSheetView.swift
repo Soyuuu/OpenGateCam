@@ -456,16 +456,17 @@ struct SettingsSheetView: View {
 
                 Picker("Video Metadata Tag", selection: Binding(
                     get: { appState.colorMetadata },
-                    set: {
-                        appState.colorMetadata = $0
-                        appState.syncPipelineRenderConfig()
-                    }
+                    set: { appState.setColorMetadata($0) }
                 )) {
                     ForEach(ColorMetadataTag.allCases) { tag in
                         Text(tag.label).tag(tag)
                     }
                 }
                 .disabled(appState.isRecording)
+
+                Text("Pilih 'BT.2020 PQ' atau 'BT.2020 HLG' (wajib HEVC 10-bit) agar Photos iPhone, QuickTime & VLC otomatis menarik kontras/warna saat diputar, sementara pixel di DaVinci Resolve tetap 100% Log murni.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
 
                 if appState.colorProfile == .appleLog2Slot {
                     HStack {

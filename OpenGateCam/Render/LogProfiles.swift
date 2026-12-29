@@ -35,6 +35,8 @@ enum ColorMetadataTag: String, CaseIterable, Identifiable, Sendable {
     case rec709Neutral
     case displayP3
     case ituR2020
+    case ituR2020PQ
+    case ituR2020HLG
 
     var id: String { rawValue }
 
@@ -42,8 +44,18 @@ enum ColorMetadataTag: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .rec709Neutral: return "Rec.709 (Neutral / Manual CST)"
         case .displayP3: return "Display P3 D65"
-        case .ituR2020: return "ITU-R BT.2020 (Apple Log / Log 2)"
+        case .ituR2020: return "ITU-R BT.2020 (Flat Log Tag)"
+        case .ituR2020PQ: return "BT.2020 PQ (Photos/VLC Assist • Log di Resolve)"
+        case .ituR2020HLG: return "BT.2020 HLG (Soft Player Assist • Log di Resolve)"
         }
+    }
+
+    var isBT2020Family: Bool {
+        self == .ituR2020 || self == .ituR2020PQ || self == .ituR2020HLG
+    }
+
+    var requires10BitHEVC: Bool {
+        self == .ituR2020PQ || self == .ituR2020HLG
     }
 }
 

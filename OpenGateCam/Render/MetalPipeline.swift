@@ -532,7 +532,7 @@ final class MetalPipeline: NSObject {
         let lutMin = cfg.activeLUT?.domainMin ?? SIMD3<Float>(0, 0, 0)
         let lutMax = cfg.activeLUT?.domainMax ?? SIMD3<Float>(1, 1, 1)
         let lutSize = UInt32(cfg.activeLUT?.size ?? 0)
-        let useBT2020 = (cfg.colorMetadata == .ituR2020) || useLog
+        let useBT2020 = cfg.colorMetadata.isBT2020Family || useLog
         let mirrorX = !isRecordPass && cfg.isFrontCamera && cfg.mirrorFrontPreview
 
         return PipelineUniforms(

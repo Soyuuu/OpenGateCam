@@ -1357,9 +1357,21 @@ final class AppState: ObservableObject {
         colorProfile = profile
         if profile.usesSoftwareLog && !isRecording {
             codec = .hevc10Bit
-            colorMetadata = .ituR2020
+            if !colorMetadata.isBT2020Family {
+                colorMetadata = .ituR2020
+            }
         } else if !profile.usesSoftwareLog && !isRecording {
             colorMetadata = activeColorSpaceName == "P3 D65" ? .displayP3 : .rec709Neutral
+        }
+        syncPipelineRenderConfig()
+    }
+
+    func setColorMetadata(_ tag: ColorMetadataTag) {
+        guard !isRecording else { return }
+        colorMetadata = tag
+        if tag.requires10BitHEVC && codec != .hevc10Bit {
+            codec = .hevc10Bit
+            showTemporaryStatus("Codec otomatis ke HEVC 10-bit untuk tag \(tag == .ituR2020PQ ? "PQ" : "HLG").")
         }
         syncPipelineRenderConfig()
     }
@@ -1852,11 +1864,11 @@ final class AppState: ObservableObject {
     }
 
     static var appShortVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.2"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.3"
     }
 
     static var appBuildNumber: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "11"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "12"
     }
 
     static var appVersionDisplay: String {
