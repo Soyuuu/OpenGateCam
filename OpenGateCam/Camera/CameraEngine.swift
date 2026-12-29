@@ -87,6 +87,8 @@ final class CameraEngine: NSObject {
     private var activeHorizontalFOV: Float = 66.0
 
     private var lastTelemetryTime: CFTimeInterval = 0
+    private var lastAutoISOTickTime: CFTimeInterval = 0
+    private var isExposureFrozenForRecord: Bool = false
     private var frameCounterWindowStart: CFTimeInterval = 0
     private var framesInWindow: Int = 0
 
@@ -325,6 +327,7 @@ final class CameraEngine: NSObject {
     func lockExposureAtCurrentValues() {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.currentVideoDevice else { return }
+            self.isExposureFrozenForRecord = true
             guard device.isExposureModeSupported(.custom) else { return }
             do {
                 try device.lockForConfiguration()
@@ -345,13 +348,18 @@ final class CameraEngine: NSObject {
     func restoreAutoExposure(biasEV: Float) {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.currentVideoDevice else { return }
-            guard device.isExposureModeSupported(.continuousAutoExposure) else { return }
+            self.isExposureFrozenForRecord = false
             do {
                 try device.lockForConfiguration()
                 defer { device.unlockForConfiguration() }
-                device.exposureMode = .continuousAutoExposure
-                let clampedBias = min(max(biasEV, device.minExposureTargetBias), device.maxExposureTargetBias)
-                device.setExposureTargetBias(clampedBias, completionHandler: nil)
+                if self.currentManualParams.isShutterPriorityAutoISO {
+                    // Stay in Shutter-Priority Auto ISO (locked shutter + live closed-loop Auto ISO resumes)
+                    ManualControls.applyExposureAndFPS(self.currentManualParams, baseFPS: self.currentBaseFPS, to: device)
+                } else if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                    let clampedBias = min(max(biasEV, device.minExposureTargetBias), device.maxExposureTargetBias)
+                    device.setExposureTargetBias(clampedBias, completionHandler: nil)
+                }
             } catch {}
         }
     }
@@ -756,6 +764,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
                 }
                 let intrinsics = Self.extractIntrinsicMatrix(from: sampleBuffer)
                 onVideoSampleBuffer?(sampleBuffer, hostPTSSeconds, activeHorizontalFOV, intrinsics, currentLensIsFront)
+                stepShutterPriorityAutoISOIfNeeded()
                 emitThrottledTelemetryIfNeeded()
             }
         } else if output === audioDataOutput {
@@ -770,6 +779,40 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
     ) {
         if output === videoDataOutput {
             onDroppedFrame?()
+        }
+    }
+
+    /// Closed-loop cinema Auto-ISO controller when Shutter is locked (e.g. 180° / 1/50) while ISO stays Auto (`Tv` mode).
+    private func stepShutterPriorityAutoISOIfNeeded() {
+        let now = CACurrentMediaTime()
+        guard now - lastAutoISOTickTime >= 0.08 else { return } // ~12.5 Hz smooth glide
+        lastAutoISOTickTime = now
+
+        sessionQueue.async { [weak self] in
+            guard let self,
+                  !self.isExposureFrozenForRecord,
+                  self.currentManualParams.isShutterPriorityAutoISO,
+                  let device = self.currentVideoDevice else {
+                return
+            }
+
+            let targetBias = self.currentManualParams.exposureBiasEV
+            let errorEV = device.exposureTargetOffset - targetBias
+            guard abs(errorEV) >= 0.08 else { return }
+
+            let format = device.activeFormat
+            let currentISO = device.iso
+            // Smooth exponential damping (~0.35 per tick) avoids flicker & exposure pumping
+            let factor = powf(2.0, -errorEV * 0.35)
+            let nextISO = min(max(currentISO * factor, format.minISO), format.maxISO)
+            guard abs(nextISO - currentISO) >= max(1.0, currentISO * 0.015) else { return }
+
+            let lockedDuration = device.exposureDuration
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                device.setExposureModeCustom(duration: lockedDuration, iso: nextISO, completionHandler: nil)
+            } catch {}
         }
     }
 

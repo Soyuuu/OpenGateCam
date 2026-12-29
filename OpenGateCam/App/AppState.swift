@@ -97,6 +97,7 @@ private struct PersistedAppSettings: Codable {
     var mirrorFrontPreview: Bool
 
     var isExposureManual: Bool
+    var isShutterManual: Bool?
     var iso: Float
     var shutterSeconds: Double
     var lock180ShutterAngle: Bool
@@ -478,6 +479,7 @@ final class AppState: ObservableObject {
             selectedUnlockedFormatID: selectedUnlockedFormatID,
             mirrorFrontPreview: mirrorFrontPreview,
             isExposureManual: manualParams.isExposureManual,
+            isShutterManual: manualParams.isShutterManual,
             iso: manualParams.iso,
             shutterSeconds: manualParams.shutterSeconds,
             lock180ShutterAngle: manualParams.lock180ShutterAngle,
@@ -562,6 +564,7 @@ final class AppState: ObservableObject {
         mirrorFrontPreview = saved.mirrorFrontPreview
 
         manualParams.isExposureManual = saved.isExposureManual
+        if let shMan = saved.isShutterManual { manualParams.isShutterManual = shMan }
         manualParams.iso = saved.iso
         manualParams.shutterSeconds = saved.shutterSeconds
         manualParams.lock180ShutterAngle = saved.lock180ShutterAngle
@@ -978,6 +981,24 @@ final class AppState: ObservableObject {
         default:
             break
         }
+    }
+
+    func pauseMainSessionForSpecialMode() {
+        guard !isRecording else { return }
+        if torchLevel > 0.0 {
+            torchLevel = 0.0
+            cameraEngine.setTorchLevel(0.0)
+        }
+        cameraEngine.stopSession()
+        gyroEISController.stopUpdates()
+    }
+
+    func resumeMainSessionAfterSpecialMode() {
+        audioManager.refreshRoutes()
+        gyroEISController.startUpdates()
+        cameraEngine.resumeSessionIfConfigured()
+        refreshMediaLibrary()
+        refreshClipAndStorageInfo()
     }
 
     // MARK: - Camera, Lenses & Pure Digital Zoom
@@ -1397,9 +1418,22 @@ final class AppState: ObservableObject {
         updateExposure { p in
             p.lock180ShutterAngle.toggle()
             if p.lock180ShutterAngle {
-                p.isExposureManual = true
-                p.iso = min(max(liveISO, deviceBounds.minISO), deviceBounds.maxISO)
+                p.isShutterManual = true
                 p.shutterSeconds = 1.0 / max(targetFPS * 2.0, 1.0)
+            } else {
+                p.isShutterManual = false
+            }
+        }
+    }
+
+    func toggleShutterManual() {
+        updateExposure { p in
+            if p.isShutterLocked {
+                p.isShutterManual = false
+                p.lock180ShutterAngle = false
+            } else {
+                p.isShutterManual = true
+                p.shutterSeconds = max(liveShutterSeconds, deviceBounds.minExposureSeconds)
             }
         }
     }
@@ -2178,7 +2212,7 @@ final class AppState: ObservableObject {
     }
 
     var formattedShutterReadout: String {
-        let sec = manualParams.isExposureManual ? manualParams.shutterSeconds : liveShutterSeconds
+        let sec = (manualParams.isShutterLocked || manualParams.isExposureManual) ? manualParams.shutterSeconds : liveShutterSeconds
         guard sec > 0, sec.isFinite else { return "--" }
 
         if manualParams.isSlowShutterActive(baseFPS: targetFPS) {
@@ -2198,11 +2232,11 @@ final class AppState: ObservableObject {
     }
 
     static var appShortVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.3"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.0"
     }
 
     static var appBuildNumber: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "16"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "17"
     }
 
     static var appVersionDisplay: String {

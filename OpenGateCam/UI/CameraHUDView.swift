@@ -17,6 +17,15 @@ private enum ActiveRightPanel: Equatable {
     case assistGuides
     case audioQuick
     case lutMenu
+    case proModes
+}
+
+private enum DedicatedProMode: String, Identifiable {
+    case multiCam
+    case rawTimeLapse
+    case cinemaDepth
+
+    var id: String { rawValue }
 }
 
 // MARK: - Blackmagic Camera-Style Landscape HUD (Right-Docked Parameter Panels)
@@ -27,6 +36,7 @@ struct CameraHUDView: View {
     @State private var activePanel: ActiveRightPanel?
     @State private var presentedSettingsTab: SettingsTab?
     @State private var showMediaBrowser = false
+    @State private var presentedProMode: DedicatedProMode?
 
     private let bmBlue = Color(red: 0.23, green: 0.62, blue: 1.0)
 
@@ -50,7 +60,7 @@ struct CameraHUDView: View {
                 .allowsHitTesting(false)
                 .modifier(
                     HardwareCaptureTriggerModifier(
-                        isEnabled: appState.enableVolumeButtonRecord && presentedSettingsTab == nil && !showMediaBrowser
+                        isEnabled: appState.enableVolumeButtonRecord && presentedSettingsTab == nil && !showMediaBrowser && presentedProMode == nil
                     ) {
                         appState.toggleRecording()
                     }
@@ -86,6 +96,27 @@ struct CameraHUDView: View {
         .sheet(isPresented: $showMediaBrowser) {
             MediaBrowserView(appState: appState)
                 .preferredColorScheme(.dark)
+        }
+        .fullScreenCover(item: $presentedProMode, onDismiss: {
+            appState.resumeMainSessionAfterSpecialMode()
+        }) { mode in
+            switch mode {
+            case .multiCam:
+                MultiCamOpenGateView(clipStore: appState.clipStore) {
+                    presentedProMode = nil
+                }
+                .preferredColorScheme(.dark)
+            case .rawTimeLapse:
+                RAWTimeLapseView(clipStore: appState.clipStore) {
+                    presentedProMode = nil
+                }
+                .preferredColorScheme(.dark)
+            case .cinemaDepth:
+                CinemaDepthView(clipStore: appState.clipStore) {
+                    presentedProMode = nil
+                }
+                .preferredColorScheme(.dark)
+            }
         }
     }
 
@@ -271,7 +302,7 @@ struct CameraHUDView: View {
                     label: "SHUTTER",
                     value: appState.formattedShutterReadout,
                     isSelected: activePanel == .shutter,
-                    isLocked: appState.manualParams.isExposureManual || appState.manualParams.lock180ShutterAngle
+                    isLocked: appState.manualParams.isShutterLocked || appState.manualParams.isExposureManual
                 ) { togglePanel(.shutter) }
 
                 VStack(alignment: .leading, spacing: 0.5) {
@@ -661,6 +692,8 @@ struct CameraHUDView: View {
                 audioQuickRightPanel
             case .lutMenu:
                 lutRightPanel
+            case .proModes:
+                proModesRightPanel
             }
         }
         .padding(.vertical, 8)
@@ -917,12 +950,12 @@ struct CameraHUDView: View {
                         ForEach(unifiedShutterDenominators, id: \.self) { denom in
                             let sec = 1.0 / Double(denom)
                             let isSlow = sec > (1.0 / max(appState.targetFPS, 1.0)) + 0.002
-                            let isSel = appState.manualParams.isExposureManual &&
+                            let isSel = appState.manualParams.isShutterManual &&
                                 !appState.manualParams.lock180ShutterAngle &&
                                 abs(appState.manualParams.shutterSeconds - sec) < (sec * 0.12)
                             Button {
                                 appState.updateExposure { p in
-                                    p.isExposureManual = true
+                                    p.isShutterManual = true
                                     p.lock180ShutterAngle = false
                                     p.shutterSeconds = sec
                                 }
@@ -949,10 +982,10 @@ struct CameraHUDView: View {
                     ) { appState.toggleShutter180Lock() }
 
                     panelChip(
-                        title: appState.manualParams.isExposureManual ? "MAN" : "AUTO",
-                        isSelected: !appState.manualParams.isExposureManual,
+                        title: appState.manualParams.isShutterLocked ? "LOCK" : "AUTO",
+                        isSelected: !appState.manualParams.isShutterLocked,
                         activeColor: bmBlue
-                    ) { appState.toggleExposureManual() }
+                    ) { appState.toggleShutterManual() }
 
                     Divider().frame(width: 44).background(Color.white.opacity(0.2))
 
@@ -960,7 +993,7 @@ struct CameraHUDView: View {
                         let sec = 1.0 / Double(quickDenom)
                         Button {
                             appState.updateExposure { p in
-                                p.isExposureManual = true
+                                p.isShutterManual = true
                                 p.lock180ShutterAngle = false
                                 p.shutterSeconds = sec
                             }
@@ -1638,6 +1671,85 @@ struct CameraHUDView: View {
         }
     }
 
+    // MARK: Panel 13 — Dedicated Pro Capture Modes (Multi-Cam 4:3, 12-bit RAW Time-Lapse, Cinema Depth 1080p)
+
+    private var proModesRightPanel: some View {
+        VStack(spacing: 6) {
+            Text("PRO MODES")
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                .foregroundColor(.white.opacity(0.6))
+
+            proModeCardButton(
+                title: "MULTI-CAM",
+                subtitle: "1440×1080 4:3 Dual",
+                icon: "rectangle.split.2x1.fill",
+                tint: .cyan
+            ) {
+                launchProMode(.multiCam)
+            }
+
+            proModeCardButton(
+                title: "RAW DNG TL",
+                subtitle: "12-bit Sensor RAW",
+                icon: "timelapse",
+                tint: .orange
+            ) {
+                launchProMode(.rawTimeLapse)
+            }
+
+            proModeCardButton(
+                title: "CINEMA DEPTH",
+                subtitle: "1080p Bokeh / Map",
+                icon: "f.cursive.circle.fill",
+                tint: .yellow
+            ) {
+                launchProMode(.cinemaDepth)
+            }
+        }
+        .frame(width: 148)
+    }
+
+    private func proModeCardButton(
+        title: String,
+        subtitle: String,
+        icon: String,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(tint)
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.white)
+                    Text(subtitle)
+                        .font(.system(size: 8.5, weight: .medium))
+                        .foregroundColor(.white.opacity(0.7))
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
+            .background(Color.white.opacity(0.10))
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(tint.opacity(0.45), lineWidth: 0.8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(appState.isRecording)
+    }
+
+    private func launchProMode(_ mode: DedicatedProMode) {
+        guard !appState.isRecording else { return }
+        activePanel = nil
+        appState.pauseMainSessionForSpecialMode()
+        presentedProMode = mode
+    }
+
     private func panelChip(
         title: String,
         isSelected: Bool,
@@ -1897,9 +2009,10 @@ struct CameraHUDView: View {
     // MARK: - Far-Right Blackmagic Navigation Sidebar
 
     private var rightNavigationSidebar: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 5) {
             Spacer()
-            sidebarNavButton(title: "Camera", icon: "video", isSelected: true) { activePanel = nil }
+            sidebarNavButton(title: "Camera", icon: "video", isSelected: activePanel != .proModes) { activePanel = nil }
+            sidebarNavButton(title: "Modes", icon: "square.grid.2x2", isSelected: activePanel == .proModes) { togglePanel(.proModes) }
             sidebarNavButton(title: "Media", icon: "play.rectangle", isSelected: false) { showMediaBrowser = true }
             sidebarNavButton(title: "Gyro", icon: "gyroscope", isSelected: false) { presentedSettingsTab = .stabilization }
             sidebarNavButton(title: "Settings", icon: "gearshape", isSelected: false) { presentedSettingsTab = .recordFormat }
@@ -1912,12 +2025,12 @@ struct CameraHUDView: View {
 
     private func sidebarNavButton(title: String, icon: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 4) {
-                Image(systemName: icon).font(.system(size: 18, weight: .light))
-                Text(title).font(.system(size: 9, weight: .medium))
+            VStack(spacing: 3) {
+                Image(systemName: icon).font(.system(size: 16, weight: .light))
+                Text(title).font(.system(size: 8.5, weight: .medium))
             }
             .foregroundColor(isSelected ? bmBlue : .white.opacity(0.82))
-            .frame(width: 54, height: 54)
+            .frame(width: 54, height: 46)
             .background(isSelected ? Color(red: 0.07, green: 0.14, blue: 0.24) : Color.white.opacity(0.001))
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .contentShape(Rectangle())

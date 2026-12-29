@@ -116,7 +116,10 @@ enum ShutterDisplayUnit: String, CaseIterable, Identifiable, Sendable {
 // MARK: - Manual Control State
 
 struct ManualControlParameters: Equatable, Sendable {
+    /// `true` = Manual ISO, `false` = Auto ISO (still runs smoothly when Shutter is locked = Shutter Priority!).
     var isExposureManual: Bool = false
+    /// `true` = Manual Shutter Speed locked (independent of Auto/Manual ISO).
+    var isShutterManual: Bool = false
     var iso: Float = 100.0
     var shutterSeconds: Double = 1.0 / 48.0
     var lock180ShutterAngle: Bool = false
@@ -133,8 +136,17 @@ struct ManualControlParameters: Equatable, Sendable {
     var focusRange: FocusRangeOption = .all
     var smoothAutoFocus: Bool = true
 
+    var isShutterLocked: Bool {
+        isShutterManual || lock180ShutterAngle
+    }
+
+    /// True when Shutter is locked (e.g. 180° or 1/50) while ISO remains automatic (`Tv` Shutter Priority).
+    var isShutterPriorityAutoISO: Bool {
+        isShutterLocked && !isExposureManual
+    }
+
     func isSlowShutterActive(baseFPS: Double) -> Bool {
-        guard isExposureManual, !lock180ShutterAngle, baseFPS > 0 else { return false }
+        guard (isShutterManual || isExposureManual), !lock180ShutterAngle, baseFPS > 0 else { return false }
         return shutterSeconds > (1.0 / baseFPS) + 0.002
     }
 
@@ -224,13 +236,19 @@ enum ManualControls {
         device.activeVideoMinFrameDuration = frameDuration
         device.activeVideoMaxFrameDuration = frameDuration
 
-        if params.isExposureManual {
-            let clampedISO = min(max(params.iso, format.minISO), format.maxISO)
-            var desiredShutter = params.shutterSeconds
+        if params.isExposureManual || params.isShutterLocked {
+            let desiredISO: Float = params.isExposureManual ? params.iso : device.iso
+            let clampedISO = min(max(desiredISO, format.minISO), format.maxISO)
+            var desiredShutter: Double
             if params.lock180ShutterAngle {
                 desiredShutter = 1.0 / max(actualFPS * 2.0, 1.0)
-            } else if isSlow && params.slowShutterBackend == .temporalBlend {
-                desiredShutter = 1.0 / max(actualFPS, 1.0)
+            } else if params.isShutterManual || params.isExposureManual {
+                desiredShutter = params.shutterSeconds
+                if isSlow && params.slowShutterBackend == .temporalBlend {
+                    desiredShutter = 1.0 / max(actualFPS, 1.0)
+                }
+            } else {
+                desiredShutter = CMTimeGetSeconds(device.exposureDuration)
             }
 
             let maxAllowedByFPS = 1.0 / max(actualFPS, 1.0)
