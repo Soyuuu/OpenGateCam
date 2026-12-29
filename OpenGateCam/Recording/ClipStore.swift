@@ -365,9 +365,9 @@ final class ClipStore {
         ) {
             for url in urls where videoExts.contains(url.pathExtension.lowercased()) {
                 let base = url.deletingPathExtension().lastPathComponent
-                let gcsv = existingFile(dir.appendingPathComponent("\(base).gcsv"))
-                let gf = existingFile(dir.appendingPathComponent("\(base).gyroflow"))
-                let cube = existingFile(dir.appendingPathComponent("\(base).cube"))
+                let gcsv = Self.existingFile(dir.appendingPathComponent("\(base).gcsv"))
+                let gf = Self.existingFile(dir.appendingPathComponent("\(base).gyroflow"))
+                let cube = Self.existingFile(dir.appendingPathComponent("\(base).cube"))
 
                 let values = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey])
                 let size = Int64(values?.fileSize ?? 0)
@@ -408,9 +408,9 @@ final class ClipStore {
                 if let asset = validAssetsByID[rec.photoAssetID] {
                     seenPhotoIDs.insert(asset.localIdentifier)
                     if itemsByBase[base] == nil {
-                        let gcsv = existingFile(dir.appendingPathComponent("\(base).gcsv"))
-                        let gf = existingFile(dir.appendingPathComponent("\(base).gyroflow"))
-                        let cube = existingFile(dir.appendingPathComponent("\(base).cube"))
+                        let gcsv = Self.existingFile(dir.appendingPathComponent("\(base).gcsv"))
+                        let gf = Self.existingFile(dir.appendingPathComponent("\(base).gyroflow"))
+                        let cube = Self.existingFile(dir.appendingPathComponent("\(base).cube"))
                         itemsByBase[base] = RecordedClipItem(
                             id: "photo:\(asset.localIdentifier)",
                             baseName: base,
@@ -450,9 +450,9 @@ final class ClipStore {
                         .first(where: { $0.type == .video })?.originalFilename ?? "OpenGateCam.mov"
                     let base = (origName as NSString).deletingPathExtension
                     if itemsByBase[base] != nil { return }
-                    let gcsv = existingFile(dir.appendingPathComponent("\(base).gcsv"))
-                    let gf = existingFile(dir.appendingPathComponent("\(base).gyroflow"))
-                    let cube = existingFile(dir.appendingPathComponent("\(base).cube"))
+                    let gcsv = Self.existingFile(dir.appendingPathComponent("\(base).gcsv"))
+                    let gf = Self.existingFile(dir.appendingPathComponent("\(base).gyroflow"))
+                    let cube = Self.existingFile(dir.appendingPathComponent("\(base).cube"))
                     itemsByBase[asset.localIdentifier] = RecordedClipItem(
                         id: "photo:\(asset.localIdentifier)",
                         baseName: base,
@@ -472,7 +472,7 @@ final class ClipStore {
         return itemsByBase.values.sorted { $0.createdAt > $1.createdAt }
     }
 
-    private func existingFile(_ url: URL) -> URL? {
+    private static func existingFile(_ url: URL) -> URL? {
         FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
