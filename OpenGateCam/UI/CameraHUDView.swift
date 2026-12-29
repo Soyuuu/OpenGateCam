@@ -2035,7 +2035,7 @@ private struct HardwareCaptureTriggerModifier: ViewModifier {
     let onTrigger: () -> Void
 
     func body(content: Content) -> some View {
-        if #available(iOS 17.2, *) {
+        if #available(iOS 18.0, *) {
             content.onCameraCaptureEvent(isEnabled: isEnabled) { event in
                 if event.phase == .ended {
                     onTrigger()

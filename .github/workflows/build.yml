@@ -27,6 +27,7 @@ jobs:
 
       - name: Build Unsigned App
         run: |
+          set -o pipefail
           xcodebuild \
             -project OpenGateCam.xcodeproj \
             -scheme OpenGateCam \
@@ -36,7 +37,13 @@ jobs:
             CODE_SIGN_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tee /tmp/xcodebuild.log || {
+              echo "=== SWIFT / XCODE ERRORS ==="
+              grep -E "error:" /tmp/xcodebuild.log | head -n 40 | while IFS= read -r line; do
+                echo "::error::$line"
+              done
+              exit 1
+            }
 
       - name: Verify & Guarantee AppIcon in Bundle
         run: |
