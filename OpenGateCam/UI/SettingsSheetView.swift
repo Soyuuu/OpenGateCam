@@ -374,7 +374,15 @@ struct SettingsSheetView: View {
                     get: { appState.minimalISPProcessing },
                     set: { appState.setMinimalISPProcessing($0) }
                 ))
-                Text("Mematikan semua processing ISP yang diizinkan iOS: Video HDR, Global Tone Mapping, Geometric Distortion Warping (13mm/26mm), dan Auto Low-Light Boost. Matikan jika ingin koreksi distorsi standar Apple.")
+                Text("Mematikan Video HDR, Global Tone Mapping, dan Auto Low-Light Boost agar hasil sedekat mungkin dengan sensor murni.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                Toggle("Koreksi Distorsi Lensa 13mm/26mm (Rectilinear)", isOn: Binding(
+                    get: { appState.lensDistortionCorrection },
+                    set: { appState.setLensDistortionCorrection($0) }
+                ))
+                Text("Default ON: meluruskan distorsi cembung 13mm/26mm pakai tabel kalibrasi pabrik Apple supaya stabilisasi Gyroflow mulus tanpa efek endet-endet di pinggir layar.")
                     .font(.caption)
                     .foregroundColor(.secondary)
 

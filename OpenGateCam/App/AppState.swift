@@ -120,6 +120,7 @@ private struct PersistedAppSettings: Codable {
     var awbAutoLockOnRecord: Bool
     var enableExpandableISO: Bool?
     var minimalISPProcessing: Bool?
+    var lensDistortionCorrection: Bool?
 
     var gyroEISLevelRaw: String
     var nativeISPStabilizationRaw: String
@@ -221,6 +222,7 @@ final class AppState: ObservableObject {
     @Published var isAWBLockedForRecord: Bool = false
     @Published var enableExpandableISO: Bool = false
     @Published var minimalISPProcessing: Bool = true
+    @Published var lensDistortionCorrection: Bool = true
 
     // MARK: - Stabilization & Gyroflow GCSV
     @Published var gyroEISLevel: GyroEISLevel = .off
@@ -512,6 +514,7 @@ final class AppState: ObservableObject {
             awbAutoLockOnRecord: awbAutoLockOnRecord,
             enableExpandableISO: enableExpandableISO,
             minimalISPProcessing: minimalISPProcessing,
+            lensDistortionCorrection: lensDistortionCorrection,
             gyroEISLevelRaw: gyroEISLevel.rawValue,
             nativeISPStabilizationRaw: nativeISPStabilization.rawValue,
             gcsvModeRaw: gcsvMode.rawValue,
@@ -606,6 +609,7 @@ final class AppState: ObservableObject {
         awbAutoLockOnRecord = saved.awbAutoLockOnRecord
         if let extISO = saved.enableExpandableISO { enableExpandableISO = extISO }
         if let minISP = saved.minimalISPProcessing { minimalISPProcessing = minISP }
+        if let ldc = saved.lensDistortionCorrection { lensDistortionCorrection = ldc }
 
         if let eis = GyroEISLevel(rawValue: saved.gyroEISLevelRaw) { gyroEISLevel = eis }
         if let isp = NativeISPStabilizationMode(rawValue: saved.nativeISPStabilizationRaw) { nativeISPStabilization = isp }
@@ -1044,6 +1048,7 @@ final class AppState: ObservableObject {
             nativeStabilization: nativeISPStabilization,
             manualParams: manualParams,
             minimalISPProcessing: minimalISPProcessing,
+            lensDistortionCorrection: lensDistortionCorrection,
             interfaceOrientation: currentInterfaceOrientation()
         ) { [weak self] result in
             guard let self else { return }
@@ -1071,6 +1076,7 @@ final class AppState: ObservableObject {
             nativeStabilization: nativeISPStabilization,
             manualParams: manualParams,
             minimalISPProcessing: minimalISPProcessing,
+            lensDistortionCorrection: lensDistortionCorrection,
             interfaceOrientation: currentInterfaceOrientation()
         ) { [weak self] result in
             guard let self else { return }
@@ -1544,6 +1550,12 @@ final class AppState: ObservableObject {
         minimalISPProcessing = enabled
         cameraEngine.setMinimalISPProcessing(enabled)
         showTemporaryStatus(enabled ? "Minimal ISP ON (Clean Sensor)" : "Minimal ISP OFF (Standard Apple ISP)")
+    }
+
+    func setLensDistortionCorrection(_ enabled: Bool) {
+        lensDistortionCorrection = enabled
+        cameraEngine.setLensDistortionCorrection(enabled)
+        showTemporaryStatus(enabled ? "Koreksi Distorsi Lensa ON (Lurus / Gyroflow Ready)" : "Koreksi Distorsi Lensa OFF (Raw Fisheye)")
     }
 
     func applyMaxRawLikePreset() {
@@ -2378,11 +2390,11 @@ final class AppState: ObservableObject {
     }
 
     static var appShortVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.6.2"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.6.3"
     }
 
     static var appBuildNumber: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "21"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "22"
     }
 
     static var appVersionDisplay: String {

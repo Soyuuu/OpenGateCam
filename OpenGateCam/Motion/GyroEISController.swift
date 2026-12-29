@@ -102,7 +102,7 @@ final class GyroEISController {
     }()
 
     private let lock = NSLock()
-    private let bufferCapacity = 512
+    private let bufferCapacity = 1024
     private var ringBuffer: [IMUMotionSample] = []
     private var ringWriteIndex = 0
     private var ringCount = 0
@@ -139,7 +139,7 @@ final class GyroEISController {
 
     func startUpdates() {
         guard motionManager.isDeviceMotionAvailable, !motionManager.isDeviceMotionActive else { return }
-        motionManager.deviceMotionUpdateInterval = 0.01 // 100 Hz
+        motionManager.deviceMotionUpdateInterval = 0.005 // Request 200 Hz (iOS runs at hardware maximum)
         motionManager.startDeviceMotionUpdates(
             using: .xArbitraryZVertical,
             to: motionQueue

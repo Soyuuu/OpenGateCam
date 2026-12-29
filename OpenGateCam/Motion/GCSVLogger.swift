@@ -315,9 +315,13 @@ final class GCSVLogger {
         guard !headerWritten else { return }
         headerWritten = true
 
-        let noteText = liveEISWasActive
-            ? "iPhone 11 Pro Open Gate [LIVE_EIS_ACTIVE]"
-            : "iPhone 11 Pro Open Gate"
+        var noteParts: [String] = ["iPhone 11 Pro Open Gate"]
+        if liveEISWasActive { noteParts.append("[LIVE_EIS_ACTIVE]") }
+        if let info = currentOpticalInfo {
+            let (fx, fy, _, _) = Self.computeOutputCameraMatrix(info: info)
+            noteParts.append(String(format: "fx=%.1f fy=%.1f", fx, fy))
+        }
+        let noteText = noteParts.joined(separator: " ")
         let unixTimestamp = Int64(Date().timeIntervalSince1970)
         let readoutStr = String(format: "%.2f", currentCalibration.readoutTimeMs)
 
@@ -538,12 +542,15 @@ final class GCSVLogger {
             "stabilization": [
                 "fov": 1.0,
                 "method": "Default",
+                "smoothing_params": [
+                    ["name": "smoothness", "value": 0.45]
+                ],
                 "frame_readout_time": readoutTimeMs,
                 "frame_readout_direction": readoutDirection.gyroflowName,
                 "adaptive_zoom_window": 4.0,
                 "adaptive_zoom_method": 1,
                 "lens_correction_amount": 0.0,
-                "max_zoom": 115.0
+                "max_zoom": 125.0
             ],
             "gyro_source": [
                 "filepath": gcsvFileName,
@@ -563,7 +570,7 @@ final class GCSVLogger {
     /// Generates standalone per-lens `.json` Lens Profile files for Gyroflow's `camera_presets/Apple/` folder.
     static func exportLensProfilesJSON(to directory: URL) -> [URL] {
         let presets: [(CameraLens, Float)] = [
-            (.ultraWide, 108.0),
+            (.ultraWide, 98.0),
             (.wide, 66.0),
             (.telephoto, 36.0),
             (.front, 72.0)

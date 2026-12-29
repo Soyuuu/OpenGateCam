@@ -84,6 +84,7 @@ final class CameraEngine: NSObject {
     private var currentManualParams = ManualControlParameters()
     private var currentTorchLevel: Float = 0.0
     private var currentMinimalISPProcessing: Bool = true
+    private var currentLensDistortionCorrection: Bool = true
     private var activeHorizontalFOV: Float = 66.0
 
     private var lastTelemetryTime: CFTimeInterval = 0
@@ -117,6 +118,7 @@ final class CameraEngine: NSObject {
         nativeStabilization: NativeISPStabilizationMode,
         manualParams: ManualControlParameters,
         minimalISPProcessing: Bool,
+        lensDistortionCorrection: Bool,
         interfaceOrientation: UIInterfaceOrientation,
         completion: @escaping (Result<CameraConfigurationSnapshot, Error>) -> Void
     ) {
@@ -126,6 +128,7 @@ final class CameraEngine: NSObject {
             self.currentManualParams = manualParams
             self.currentBaseFPS = targetFPS
             self.currentMinimalISPProcessing = minimalISPProcessing
+            self.currentLensDistortionCorrection = lensDistortionCorrection
 
             do {
                 let snapshot = try self.applyConfigurationLocked(
@@ -154,6 +157,7 @@ final class CameraEngine: NSObject {
         nativeStabilization: NativeISPStabilizationMode,
         manualParams: ManualControlParameters,
         minimalISPProcessing: Bool,
+        lensDistortionCorrection: Bool,
         interfaceOrientation: UIInterfaceOrientation,
         completion: @escaping (Result<CameraConfigurationSnapshot, Error>) -> Void
     ) {
@@ -163,6 +167,7 @@ final class CameraEngine: NSObject {
             self.currentManualParams = manualParams
             self.currentBaseFPS = targetFPS
             self.currentMinimalISPProcessing = minimalISPProcessing
+            self.currentLensDistortionCorrection = lensDistortionCorrection
 
             do {
                 let snapshot = try self.applyConfigurationLocked(
@@ -248,7 +253,7 @@ final class CameraEngine: NSObject {
     }
 
     /// Live toggle for Minimal ISP Processing (disables Video HDR, Global Tone Mapping,
-    /// Geometric Distortion Warping & Auto Low-Light Boost to stay as close to raw sensor as iOS permits).
+    /// & Auto Low-Light Boost to stay as close to raw sensor as iOS permits).
     func setMinimalISPProcessing(_ enabled: Bool) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -257,12 +262,39 @@ final class CameraEngine: NSObject {
             do {
                 try device.lockForConfiguration()
                 defer { device.unlockForConfiguration() }
-                Self.applyISPProcessingLocked(minimal: enabled, to: device)
+                Self.applyISPProcessingLocked(
+                    minimal: enabled,
+                    lensDistortionCorrection: self.currentLensDistortionCorrection,
+                    to: device
+                )
             } catch {}
         }
     }
 
-    private static func applyISPProcessingLocked(minimal: Bool, to device: AVCaptureDevice) {
+    /// Independent toggle for Apple's hardware Geometric Distortion Correction (13mm/26mm rectilinear).
+    /// Keeping this ON removes barrel distortion so Gyroflow rotation stabilization is razor-accurate edge-to-edge!
+    func setLensDistortionCorrection(_ enabled: Bool) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.currentLensDistortionCorrection = enabled
+            guard let device = self.currentVideoDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                Self.applyISPProcessingLocked(
+                    minimal: self.currentMinimalISPProcessing,
+                    lensDistortionCorrection: enabled,
+                    to: device
+                )
+            } catch {}
+        }
+    }
+
+    private static func applyISPProcessingLocked(
+        minimal: Bool,
+        lensDistortionCorrection: Bool,
+        to device: AVCaptureDevice
+    ) {
         device.automaticallyAdjustsVideoHDREnabled = false
         if device.activeFormat.isVideoHDRSupported {
             device.isVideoHDREnabled = false
@@ -271,7 +303,7 @@ final class CameraEngine: NSObject {
             device.isGlobalToneMappingEnabled = !minimal
         }
         if device.isGeometricDistortionCorrectionSupported {
-            device.isGeometricDistortionCorrectionEnabled = !minimal
+            device.isGeometricDistortionCorrectionEnabled = lensDistortionCorrection
         }
         if device.isLowLightBoostSupported {
             device.automaticallyEnablesLowLightBoostWhenAvailable = !minimal
@@ -656,7 +688,11 @@ final class CameraEngine: NSObject {
             defer { device.unlockForConfiguration() }
 
             device.activeFormat = chosenPair.format
-            Self.applyISPProcessingLocked(minimal: currentMinimalISPProcessing, to: device)
+            Self.applyISPProcessingLocked(
+                minimal: currentMinimalISPProcessing,
+                lensDistortionCorrection: currentLensDistortionCorrection,
+                to: device
+            )
 
             if device.activeFormat.supportedColorSpaces.contains(.P3_D65) {
                 device.activeColorSpace = .P3_D65
@@ -761,13 +797,18 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
         if output === videoDataOutput {
             autoreleasepool {
                 let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-                let hostPTSSeconds: Double
+                let baseHostPTS: Double
                 if let syncClock = session.synchronizationClock {
                     let converted = CMSyncConvertTime(rawPTS, from: syncClock, to: CMClockGetHostTimeClock())
-                    hostPTSSeconds = CMTimeGetSeconds(converted)
+                    baseHostPTS = CMTimeGetSeconds(converted)
                 } else {
-                    hostPTSSeconds = CMTimeGetSeconds(rawPTS)
+                    baseHostPTS = CMTimeGetSeconds(rawPTS)
                 }
+                // Shift frame timestamp from integration start to exact exposure center (+0.5 * shutter)
+                // so Gyroflow .gcsv & Live Gyro-EIS lock to ~0.0 ms at every shutter speed!
+                let expSec = currentVideoDevice.map { CMTimeGetSeconds($0.exposureDuration) } ?? 0.0
+                let halfExposure = (expSec.isFinite && expSec > 0) ? min(expSec * 0.5, 0.050) : 0.0
+                let hostPTSSeconds = baseHostPTS + halfExposure
                 let intrinsics = Self.extractIntrinsicMatrix(from: sampleBuffer)
                 onVideoSampleBuffer?(sampleBuffer, hostPTSSeconds, activeHorizontalFOV, intrinsics, currentLensIsFront)
                 stepShutterPriorityAutoISOIfNeeded()
