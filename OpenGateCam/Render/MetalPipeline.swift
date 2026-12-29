@@ -50,6 +50,7 @@ enum BlackProMistLevel: String, CaseIterable, Identifiable, Codable, Sendable {
     case off
     case subtle
     case medium
+    case strong
 
     var id: String { rawValue }
 
@@ -58,6 +59,7 @@ enum BlackProMistLevel: String, CaseIterable, Identifiable, Codable, Sendable {
         case .off: return "Off"
         case .subtle: return "1/8 (Subtle)"
         case .medium: return "1/4 (Medium)"
+        case .strong: return "1/2 (Strong Dreamy)"
         }
     }
 
@@ -66,14 +68,16 @@ enum BlackProMistLevel: String, CaseIterable, Identifiable, Codable, Sendable {
         case .off: return "OFF"
         case .subtle: return "1/8"
         case .medium: return "1/4"
+        case .strong: return "1/2"
         }
     }
 
     var shaderStrength: Float {
         switch self {
         case .off: return 0.0
-        case .subtle: return 0.24
-        case .medium: return 0.45
+        case .subtle: return 0.42
+        case .medium: return 0.78
+        case .strong: return 1.25
         }
     }
 }

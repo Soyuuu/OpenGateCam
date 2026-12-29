@@ -107,14 +107,14 @@ struct CameraHUDView: View {
                         appState.clearSubjectTracking()
                     }
                     .onTapGesture(count: 1) { location in
-                        if activePanel != nil {
-                            withAnimation(.easeOut(duration: 0.16)) { activePanel = nil }
-                        } else if videoRect.width > 1, videoRect.height > 1, videoRect.contains(location) {
+                        if videoRect.width > 1, videoRect.height > 1, videoRect.contains(location) {
                             let uv = CGPoint(
                                 x: (location.x - videoRect.minX) / videoRect.width,
                                 y: (location.y - videoRect.minY) / videoRect.height
                             )
                             appState.handleTapToFocus(atPreviewNormalizedPoint: uv)
+                        } else if activePanel != nil {
+                            withAnimation(.easeOut(duration: 0.16)) { activePanel = nil }
                         }
                     }
 

@@ -203,26 +203,63 @@ inline float3 sampleProMistBloom(
     float2 sourceSize,
     uint isFullRange
 ) {
-    float2 px = 1.0f / max(sourceSize, float2(1.0f));
-    const float2 dirs[8] = {
+    // Aspect-correct UV-percentage radii so halo size looks identical across 4K, 3K, 1080p, and 720p!
+    float aspect = max(sourceSize.x, 1.0f) / max(sourceSize.y, 1.0f);
+    float2 uvAspect = float2(1.0f, aspect);
+
+    const float2 dirs8[8] = {
         float2( 1.0f,  0.0f), float2(-1.0f,  0.0f),
         float2( 0.0f,  1.0f), float2( 0.0f, -1.0f),
-        float2( 0.707f,  0.707f), float2(-0.707f,  0.707f),
-        float2( 0.707f, -0.707f), float2(-0.707f, -0.707f)
+        float2( 0.7071f,  0.7071f), float2(-0.7071f,  0.7071f),
+        float2( 0.7071f, -0.7071f), float2(-0.7071f, -0.7071f)
+    };
+    const float2 dirs8Rot[8] = {
+        float2( 0.9239f,  0.3827f), float2(-0.9239f,  0.3827f),
+        float2( 0.9239f, -0.3827f), float2(-0.9239f, -0.3827f),
+        float2( 0.3827f,  0.9239f), float2(-0.3827f,  0.9239f),
+        float2( 0.3827f, -0.9239f), float2(-0.3827f, -0.9239f)
     };
 
     float3 accum = float3(0.0f);
+    float weightTotal = 0.0f;
+
+    // Ring 1 (0.65% width — tight creamy glow around highlights)
     for (int i = 0; i < 8; i++) {
-        float r = (i < 4) ? 5.5f : 13.0f;
-        float2 su = clamp(uv + dirs[i] * px * r, float2(0.0f), float2(1.0f));
+        float2 su = clamp(uv + dirs8[i] * uvAspect * 0.0065f, float2(0.0f), float2(1.0f));
         float yS = lumaTex.sample(s, su, level(0.0f)).r;
         float2 cS = chromaTex.sample(s, su, level(0.0f)).rg;
         float3 linS = linearizeRec709(ycbcrToRGB(yS, cS, isFullRange));
         float lum = dot(linS, float3(0.2126f, 0.7152f, 0.0722f));
-        float mask = smoothstep(0.55f, 1.0f, lum);
-        accum += linS * mask;
+        float mask = smoothstep(0.26f, 0.92f, lum);
+        accum += linS * mask * 1.0f;
+        weightTotal += 1.0f;
     }
-    return (accum / 8.0f) * float3(1.05f, 0.99f, 0.94f);
+
+    // Ring 2 (1.6% width — classic Tiffen Black Pro-Mist mid-halo)
+    for (int i = 0; i < 8; i++) {
+        float2 su = clamp(uv + dirs8Rot[i] * uvAspect * 0.016f, float2(0.0f), float2(1.0f));
+        float yS = lumaTex.sample(s, su, level(0.0f)).r;
+        float2 cS = chromaTex.sample(s, su, level(0.0f)).rg;
+        float3 linS = linearizeRec709(ycbcrToRGB(yS, cS, isFullRange));
+        float lum = dot(linS, float3(0.2126f, 0.7152f, 0.0722f));
+        float mask = smoothstep(0.30f, 0.95f, lum);
+        accum += linS * mask * 0.75f;
+        weightTotal += 0.75f;
+    }
+
+    // Ring 3 (3.0% width — wide dreamy atmospheric halation veil)
+    for (int i = 0; i < 4; i++) {
+        float2 su = clamp(uv + dirs8[i] * uvAspect * 0.030f, float2(0.0f), float2(1.0f));
+        float yS = lumaTex.sample(s, su, level(0.0f)).r;
+        float2 cS = chromaTex.sample(s, su, level(0.0f)).rg;
+        float3 linS = linearizeRec709(ycbcrToRGB(yS, cS, isFullRange));
+        float lum = dot(linS, float3(0.2126f, 0.7152f, 0.0722f));
+        float mask = smoothstep(0.38f, 0.98f, lum);
+        accum += linS * mask * 0.55f;
+        weightTotal += 0.55f;
+    }
+
+    return (accum / max(weightTotal, 1.0f)) * float3(1.06f, 0.99f, 0.93f);
 }
 
 // Shared single-pass color evaluation (Zoom/EIS -> Scale -> Temporal Blend -> Pro-Mist -> Log -> 3D LUT / Gamma Assist)
