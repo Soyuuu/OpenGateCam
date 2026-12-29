@@ -114,8 +114,11 @@ final class GyroEISController {
 
     private var landscapeRightAxis: AxisSignConfig
     private var landscapeLeftAxis: AxisSignConfig
+    private var lastHorizonEmitTime: Double = 0
 
     var onNewMotionSample: ((IMUMotionSample) -> Void)?
+    /// Emits `(rollDegrees, pitchDegrees)` at ~20 Hz for Virtual Horizon / Electronic Level UI.
+    var onHorizonUpdate: ((Float, Float) -> Void)?
 
     private static let rightAxisKey = "opengatecam.eis.axis.landscapeRight"
     private static let leftAxisKey = "opengatecam.eis.axis.landscapeLeft"
@@ -225,9 +228,25 @@ final class GyroEISController {
         ringWriteIndex = (ringWriteIndex + 1) % bufferCapacity
         ringCount = min(ringCount + 1, bufferCapacity)
         let callback = onNewMotionSample
+        let horizonCallback = onHorizonUpdate
+        let leftOrient = isLandscapeLeft
+        let shouldEmitHorizon = (horizonCallback != nil) && (motion.timestamp - lastHorizonEmitTime >= 0.05)
+        if shouldEmitHorizon { lastHorizonEmitTime = motion.timestamp }
         lock.unlock()
 
         callback?(sample)
+
+        if shouldEmitHorizon, let hcb = horizonCallback {
+            // Compute landscape horizon roll (degrees from level) & pitch (up/down tilt) from smooth gravity vector
+            let gx = leftOrient ? g.x : -g.x
+            let gy = leftOrient ? -g.y : g.y
+            let rollRad = atan2(gy, max(0.001, abs(gx))) * (gx >= 0 ? 1.0 : -1.0)
+            let rollDeg = Float(rollRad * 180.0 / .pi)
+            let pitchDeg = Float(asin(min(max(-g.z, -1.0), 1.0)) * 180.0 / .pi)
+            DispatchQueue.main.async {
+                hcb(rollDeg, pitchDeg)
+            }
+        }
     }
 
     func samples(from startTime: Double, to endTime: Double) -> [IMUMotionSample] {

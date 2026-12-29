@@ -125,6 +125,50 @@ struct SettingsSheetView: View {
 
     private var recordAndFormatTab: some View {
         Form {
+            Section("Custom Camera Presets (C1 / C2 / C3)") {
+                ForEach(1...3, id: \.self) { slot in
+                    let hasSaved = appState.savedPresetSlots.contains(slot)
+                    HStack(spacing: 10) {
+                        Text("C\(slot)")
+                            .font(.system(size: 13, weight: .heavy, design: .monospaced))
+                            .foregroundColor(hasSaved ? .cyan : .secondary)
+                            .frame(width: 28)
+
+                        Text(hasSaved ? "Tersimpan" : "Kosong")
+                            .font(.caption)
+                            .foregroundColor(hasSaved ? .primary : .secondary)
+
+                        Spacer()
+
+                        if hasSaved {
+                            Button("Load") {
+                                appState.loadCameraPreset(slot: slot)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.blue)
+                            .controlSize(.small)
+                            .disabled(appState.isRecording)
+                        }
+
+                        Button("Save") {
+                            appState.saveCameraPreset(slot: slot)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.orange)
+                        .controlSize(.small)
+
+                        if hasSaved {
+                            Button(role: .destructive) {
+                                appState.clearCameraPreset(slot: slot)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
+
             Section("Aspect Ratio & Resolution Preset") {
                 Picker("Capture Mode", selection: Binding(
                     get: { appState.captureMode },
@@ -153,6 +197,19 @@ struct SettingsSheetView: View {
                     }
                 }
                 .disabled(appState.isRecording)
+
+                Picker("Off-Speed Slow-Mo", selection: $appState.offSpeedConform) {
+                    ForEach(OffSpeedConformOption.allCases) { opt in
+                        Text(opt.label).tag(opt)
+                    }
+                }
+                .disabled(appState.isRecording)
+
+                if appState.isOffSpeedSlowMoActive, let conform = appState.effectiveOffSpeedConformFPS {
+                    Text(String(format: "Aktif: %.0f fps → %.0f fps (%.1f× Slow-Mo, audio otomatis mute).", appState.targetFPS, conform, appState.targetFPS / conform))
+                        .font(.caption)
+                        .foregroundColor(.cyan)
+                }
 
                 HStack {
                     Text("Sensor → Writer")
@@ -209,6 +266,17 @@ struct SettingsSheetView: View {
                     }
                 }
                 .disabled(appState.isRecording)
+
+                Toggle("Time-of-Day Timecode Track (tmcd • .mov)", isOn: $appState.enableTimecodeTrack)
+                    .disabled(appState.isRecording)
+
+                HStack {
+                    Text("Crash-Safe Fragmented Write")
+                    Spacer()
+                    Text("Active (Every 5s)")
+                        .font(.caption.monospaced())
+                        .foregroundColor(.green)
+                }
 
                 Toggle("Auto-Export ke Photos", isOn: $appState.autoExportToPhotos)
             }
@@ -468,6 +536,31 @@ struct SettingsSheetView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
 
+                Picker("Digital Black Pro-Mist (Bloom)", selection: Binding(
+                    get: { appState.blackProMistLevel },
+                    set: {
+                        appState.blackProMistLevel = $0
+                        appState.syncPipelineRenderConfig()
+                    }
+                )) {
+                    ForEach(BlackProMistLevel.allCases) { lvl in
+                        Text(lvl.label).tag(lvl)
+                    }
+                }
+
+                if appState.blackProMistLevel != .off {
+                    Toggle("Bake Pro-Mist ke File Video", isOn: Binding(
+                        get: { appState.blackProMistBakeToRecord },
+                        set: {
+                            appState.blackProMistBakeToRecord = $0
+                            appState.syncPipelineRenderConfig()
+                        }
+                    ))
+                    Text("Dihitung di linear light sebelum kurva Apple Log 10-bit. Jika Bake ON, efek glow lembut ikut permanen ke rekaman seperti filter kaca asli.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
                 if appState.colorProfile == .appleLog2Slot {
                     HStack {
                         Text("Apple Log 2 Curve")
@@ -643,30 +736,83 @@ struct SettingsSheetView: View {
                 }
             }
 
-            Section("Sample Rate & Gain Trim") {
+            Section("Audio Format, Auto AGC & DSP Protection") {
+                Picker("Audio Format", selection: $appState.audioCodec) {
+                    ForEach(AudioCodecOption.allCases) { opt in
+                        Text(opt.label).tag(opt)
+                    }
+                }
+                .disabled(appState.isRecording)
+
+                Toggle("Auto Audio Level (Apple Camera AGC)", isOn: Binding(
+                    get: { appState.audioAutoLevel },
+                    set: { appState.setAudioAutoLevel($0) }
+                ))
+                Text("Default ON: mengikuti auto-level bawaan iPhone (otomatis adaptif dari ngobrol pelan sampai konser).")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                if !appState.audioAutoLevel {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Manual Input Gain / Trim")
+                            Spacer()
+                            Text(String(format: "%+.1f dB", appState.audioGainTrimDB))
+                                .font(.system(.body, design: .monospaced))
+                                .foregroundColor(.orange)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { Double(appState.audioGainTrimDB) },
+                                set: { appState.setAudioGainTrim(Float($0)) }
+                            ),
+                            in: -18.0...18.0,
+                            step: 0.5
+                        )
+                        .tint(.orange)
+                    }
+                }
+
+                Picker("Low-Cut Wind Filter", selection: Binding(
+                    get: { appState.audioLowCut },
+                    set: { appState.setAudioLowCut($0) }
+                )) {
+                    ForEach(AudioLowCutOption.allCases) { opt in
+                        Text(opt.label).tag(opt)
+                    }
+                }
+
+                Toggle("Anti-Clip Limiter (-1.5 dBFS)", isOn: Binding(
+                    get: { appState.enableAudioLimiter },
+                    set: { appState.setAudioLimiter($0) }
+                ))
+            }
+
+            Section("Live Monitoring & Music Playback") {
+                Toggle("Live Headphone Monitor (Kabel / Bluetooth)", isOn: Binding(
+                    get: { appState.enableHeadphoneMonitor },
+                    set: { appState.setHeadphoneMonitor($0) }
+                ))
+                HStack {
+                    Text("Output Monitor")
+                    Spacer()
+                    Text(appState.isHeadphoneOutputConnected ? appState.activeAudioOutputName : "Earphone belum terhubung")
+                        .font(.caption)
+                        .foregroundColor(appState.isHeadphoneOutputConnected ? .green : .secondary)
+                }
+
+                Toggle("Tetap Putar Musik Saat Rekam (Mix Audio)", isOn: Binding(
+                    get: { appState.mixBackgroundMusic },
+                    set: { appState.setMixBackgroundMusic($0) }
+                ))
+                Text("Memungkinkan Spotify / Apple Music tetap menyala saat menekan Record.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
                 HStack {
                     Text("Sample Rate")
                     Spacer()
                     Text("48.0 kHz").font(.system(.body, design: .monospaced)).foregroundColor(.secondary)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Input Gain / Meter Trim")
-                        Spacer()
-                        Text(String(format: "%+.1f dB", appState.audioGainTrimDB))
-                            .font(.system(.body, design: .monospaced))
-                            .foregroundColor(.orange)
-                    }
-                    Slider(
-                        value: Binding(
-                            get: { Double(appState.audioGainTrimDB) },
-                            set: { appState.setAudioGainTrim(Float($0)) }
-                        ),
-                        in: -18.0...18.0,
-                        step: 0.5
-                    )
-                    .tint(.orange)
                 }
             }
         }
@@ -707,6 +853,14 @@ struct SettingsSheetView: View {
                     get: { appState.manualParams.smoothAutoFocus },
                     set: { appState.setSmoothAutoFocus($0) }
                 ))
+
+                Picker("Rack Focus A ↔ B Duration", selection: $appState.rackFocusDuration) {
+                    Text("0.5s").tag(0.5)
+                    Text("1.0s").tag(1.0)
+                    Text("1.5s").tag(1.5)
+                    Text("2.0s").tag(2.0)
+                    Text("3.0s").tag(3.0)
+                }
             }
 
             Section("Viewfinder Resolution (Smoothness & Thermal)") {
@@ -747,6 +901,28 @@ struct SettingsSheetView: View {
                 }
 
                 Toggle("Tampilkan EV Light Meter (-3..+3 EV)", isOn: $appState.showEVMeter)
+                Toggle("Virtual Horizon / Waterpass Elektronik", isOn: $appState.showVirtualHorizon)
+            }
+
+            Section("Hardware Triggers, OLED Dimmer & External Monitor") {
+                Toggle("Tombol Volume / AirPods untuk Record", isOn: $appState.enableVolumeButtonRecord)
+                Text("Gunakan tombol fisik Volume Up/Down, remote Bluetooth, atau tangkai AirPods untuk Start/Stop Record.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                Picker("Auto-Dim Layar OLED saat Rekam", selection: $appState.autoDimOLEDAfterSeconds) {
+                    Text("Off").tag(0)
+                    Text("15 detik").tag(15)
+                    Text("30 detik").tag(30)
+                }
+
+                HStack {
+                    Text("HDMI / AirPlay Clean Feed")
+                    Spacer()
+                    Text(appState.externalMonitorManager.isExternalConnected ? "Connected (Clean Feed)" : "Standby")
+                        .font(.caption.monospaced())
+                        .foregroundColor(appState.externalMonitorManager.isExternalConnected ? .green : .secondary)
+                }
             }
 
             Section("Assist Overlays (Preview Only)") {

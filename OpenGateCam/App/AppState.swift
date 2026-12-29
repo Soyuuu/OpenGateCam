@@ -150,6 +150,22 @@ private struct PersistedAppSettings: Codable {
     var enableFalseColor: Bool
     var frameGuideRaw: String
     var recordPriorityThrottle: Bool
+
+    // Batch 1 Pro Cinema Extensions (Optional for backward compatibility)
+    var offSpeedConformRaw: String?
+    var enableTimecodeTrack: Bool?
+    var blackProMistLevelRaw: String?
+    var blackProMistBakeToRecord: Bool?
+    var audioCodecRaw: String?
+    var audioAutoLevel: Bool?
+    var audioLowCutRaw: String?
+    var enableAudioLimiter: Bool?
+    var enableHeadphoneMonitor: Bool?
+    var mixBackgroundMusic: Bool?
+    var showVirtualHorizon: Bool?
+    var enableVolumeButtonRecord: Bool?
+    var autoDimOLEDAfterSeconds: Int?
+    var rackFocusDuration: Double?
 }
 
 // MARK: - AppState (Single Source of Truth: UI <-> All Engines)
@@ -167,6 +183,7 @@ final class AppState: ObservableObject {
     let audioManager = AudioManager()
     let clipStore = ClipStore()
     let videoWriter = VideoWriter()
+    let externalMonitorManager = ExternalMonitorManager()
 
     // MARK: - Camera, Lenses, Front Cam & Focal Length mm Zoom
     @Published var availableLenses: [CameraLens] = CameraLens.allCases
@@ -216,6 +233,8 @@ final class AppState: ObservableObject {
     @Published var colorMetadata: ColorMetadataTag = .displayP3
     @Published var enableGammaAssist: Bool = true
     @Published var embedLUTMode: EmbedLUTMode = .editableMetaLUTOnly
+    @Published var blackProMistLevel: BlackProMistLevel = .off
+    @Published var blackProMistBakeToRecord: Bool = false
     @Published var appleLog2CustomSlot: LogProfileConstants?
     @Published var lutMode: LUTApplicationMode = .off
     @Published var savedLUTURLs: [URL] = []
@@ -227,16 +246,27 @@ final class AppState: ObservableObject {
     private var lastNonZeroTorchLevel: Double = 0.5
     private var pendingCubeTextForRecording: String?
 
-    // MARK: - Codec, Container & Bitrate
+    // MARK: - Codec, Container, Off-Speed Slow-Mo & Timecode
     @Published var codec: VideoCodecOption = .hevc8Bit
     @Published var container: VideoContainerOption = .mov
     @Published var bitrateMbps: Double = 55.0
     @Published var gopLength: GOPLengthOption = .gop24
+    @Published var offSpeedConform: OffSpeedConformOption = .off
+    @Published var enableTimecodeTrack: Bool = true
     @Published var autoExportToPhotos: Bool = false
 
-    // MARK: - Audio & VU Meter
+    // MARK: - Audio Pro & Compact VU Meter
+    @Published var audioCodec: AudioCodecOption = .aac
+    @Published var audioAutoLevel: Bool = true
+    @Published var audioLowCut: AudioLowCutOption = .off
+    @Published var enableAudioLimiter: Bool = true
+    @Published var enableHeadphoneMonitor: Bool = false
+    @Published var mixBackgroundMusic: Bool = false
+    @Published var isHeadphoneOutputConnected: Bool = false
+    @Published var activeAudioOutputName: String = "Speaker"
     @Published var audioInputs: [AudioInputOption] = []
     @Published var activeAudioInputName: String = "iPhone Microphone"
+    @Published var compactAudioInputName: String = "iPhone Mic"
     @Published var audioDataSources: [AudioDataSourceOption] = []
     @Published var selectedAudioDataSourceID: Int?
     @Published var isAllMicsAudioMode: Bool = false
@@ -245,10 +275,24 @@ final class AppState: ObservableObject {
     @Published var audioGainTrimDB: Float = 0.0
     @Published var audioMeterLevels: AudioMeterLevels = .silence
 
-    // MARK: - Monitoring, Viewfinder Resolution & Thermal Safety
+    // MARK: - Monitoring, Virtual Horizon, OLED Dimmer, Volume Record & Presets
     @Published var viewfinderResolution: ViewfinderResolutionOption = .p720
     @Published var showMonitorScope: Bool = true
     @Published var showEVMeter: Bool = true
+    @Published var showVirtualHorizon: Bool = false
+    @Published var horizonRollDegrees: Float = 0.0
+    @Published var horizonPitchDegrees: Float = 0.0
+    @Published var enableVolumeButtonRecord: Bool = true
+    @Published var autoDimOLEDAfterSeconds: Int = 0
+    @Published var isOLEDDimmed: Bool = false
+    @Published var savedPresetSlots: Set<Int> = []
+
+    // MARK: - Rack Focus A <-> B (Cubic-Bezier Smooth Transition)
+    @Published var rackFocusPointA: Float?
+    @Published var rackFocusPointB: Float?
+    @Published var rackFocusDuration: Double = 1.5
+    @Published var isRackFocusRunning: Bool = false
+    @Published var rackFocusAtB: Bool = false
     @Published var scopeType: ScopeType = .histogram
     @Published var scopeData: ScopeFrameData = .empty
     @Published var enableZebra: Bool = false
@@ -261,6 +305,7 @@ final class AppState: ObservableObject {
 
     // MARK: - Live Recording & Telemetry
     @Published var isRecording: Bool = false
+    @Published var isRecordingPaused: Bool = false
     @Published var recordingDuration: TimeInterval = 0
     @Published var droppedFrameCount: Int = 0
     @Published var nextClipFileName: String = "CLIP_0001.mov"
@@ -302,7 +347,13 @@ final class AppState: ObservableObject {
     private var lastAppliedFocusPoint: CGPoint = CGPoint(x: 0.5, y: 0.5)
 
     private var recordingStartDate: Date?
+    private var accumulatedRecordedSeconds: TimeInterval = 0
     private var recordingTimer: Timer?
+    private var rackDisplayLink: CADisplayLink?
+    private var rackDisplayLinkProxy: ZoomDisplayLinkProxy?
+    private var rackAnimStartTime: CFTimeInterval = 0
+    private var rackAnimFromPos: Float = 0.5
+    private var rackAnimToPos: Float = 0.5
     private var bannerDismissTask: Task<Void, Never>?
     private var warningDismissTask: Task<Void, Never>?
     private var wbPopupDismissTask: Task<Void, Never>?
@@ -350,6 +401,18 @@ final class AppState: ObservableObject {
         isExpandableISOActive ? log2f(activeISODigitalGain) : 0.0
     }
 
+    var effectiveOffSpeedConformFPS: Double? {
+        guard let targetConform = offSpeedConform.targetPlaybackFPS,
+              targetFPS > targetConform + 1.0 else {
+            return nil
+        }
+        return targetConform
+    }
+
+    var isOffSpeedSlowMoActive: Bool {
+        effectiveOffSpeedConformFPS != nil
+    }
+
     var effectiveFocalLengthLabel: String {
         "\(Int(targetFocalLengthMM.rounded()))mm"
     }
@@ -373,7 +436,12 @@ final class AppState: ObservableObject {
         self.targetFocalLengthMM = selectedLens.nativeFocalLengthMM
         self.lensCalibration = GCSVLogger.calibration(for: selectedLens)
         self.gyroEISController.setLevel(gyroEISLevel)
+        self.audioManager.setAutoLevelEnabled(audioAutoLevel)
         self.audioManager.setGainTrimDB(audioGainTrimDB)
+        self.audioManager.setLowCutOption(audioLowCut)
+        self.audioManager.setLimiterEnabled(enableAudioLimiter)
+        self.audioManager.setMixBackgroundMusicEnabled(mixBackgroundMusic)
+        self.refreshSavedPresetSlots()
 
         wireSubsystems()
         observeDeviceMonitors()
@@ -395,7 +463,14 @@ final class AppState: ObservableObject {
 
     func savePersistedSettings() {
         guard !isRestoringSettings else { return }
-        let snapshot = PersistedAppSettings(
+        let snapshot = makeCurrentSettingsSnapshot()
+        if let data = try? JSONEncoder().encode(snapshot) {
+            UserDefaults.standard.set(data, forKey: Self.persistedSettingsKey)
+        }
+    }
+
+    private func makeCurrentSettingsSnapshot() -> PersistedAppSettings {
+        PersistedAppSettings(
             selectedLensRaw: selectedLens.rawValue,
             captureModeRaw: captureMode.rawValue,
             useAlternateOpenGateSize: useAlternateOpenGateSize,
@@ -449,11 +524,22 @@ final class AppState: ObservableObject {
             peakingColorRaw: peakingColor.rawValue,
             enableFalseColor: enableFalseColor,
             frameGuideRaw: frameGuide.rawValue,
-            recordPriorityThrottle: recordPriorityThrottle
+            recordPriorityThrottle: recordPriorityThrottle,
+            offSpeedConformRaw: offSpeedConform.rawValue,
+            enableTimecodeTrack: enableTimecodeTrack,
+            blackProMistLevelRaw: blackProMistLevel.rawValue,
+            blackProMistBakeToRecord: blackProMistBakeToRecord,
+            audioCodecRaw: audioCodec.rawValue,
+            audioAutoLevel: audioAutoLevel,
+            audioLowCutRaw: audioLowCut.rawValue,
+            enableAudioLimiter: enableAudioLimiter,
+            enableHeadphoneMonitor: enableHeadphoneMonitor,
+            mixBackgroundMusic: mixBackgroundMusic,
+            showVirtualHorizon: showVirtualHorizon,
+            enableVolumeButtonRecord: enableVolumeButtonRecord,
+            autoDimOLEDAfterSeconds: autoDimOLEDAfterSeconds,
+            rackFocusDuration: rackFocusDuration
         )
-        if let data = try? JSONEncoder().encode(snapshot) {
-            UserDefaults.standard.set(data, forKey: Self.persistedSettingsKey)
-        }
     }
 
     private func restorePersistedSettings() {
@@ -461,6 +547,10 @@ final class AppState: ObservableObject {
               let saved = try? JSONDecoder().decode(PersistedAppSettings.self, from: data) else {
             return
         }
+        applySettingsSnapshot(saved)
+    }
+
+    private func applySettingsSnapshot(_ saved: PersistedAppSettings) {
         isRestoringSettings = true
         defer { isRestoringSettings = false }
 
@@ -490,15 +580,9 @@ final class AppState: ObservableObject {
         if let rawRange = saved.focusRangeRaw, let range = FocusRangeOption(rawValue: rawRange) {
             manualParams.focusRange = range
         }
-        if let smoothAF = saved.smoothAutoFocus {
-            manualParams.smoothAutoFocus = smoothAF
-        }
-        if let trackOn = saved.subjectTrackingEnabled {
-            subjectTrackingEnabled = trackOn
-        }
-        if let zoomSld = saved.showZoomSliderInLensPanel {
-            showZoomSliderInLensPanel = zoomSld
-        }
+        if let smoothAF = saved.smoothAutoFocus { manualParams.smoothAutoFocus = smoothAF }
+        if let trackOn = saved.subjectTrackingEnabled { subjectTrackingEnabled = trackOn }
+        if let zoomSld = saved.showZoomSliderInLensPanel { showZoomSliderInLensPanel = zoomSld }
 
         if let unit = ShutterDisplayUnit(rawValue: saved.shutterDisplayUnitRaw) { shutterDisplayUnit = unit }
         isoAutoLockOnRecord = saved.isoAutoLockOnRecord
@@ -547,6 +631,87 @@ final class AppState: ObservableObject {
         enableFalseColor = saved.enableFalseColor
         if let fg = FrameGuideOption(rawValue: saved.frameGuideRaw) { frameGuide = fg }
         recordPriorityThrottle = saved.recordPriorityThrottle
+
+        // Batch 1 optional fields
+        if let rawOS = saved.offSpeedConformRaw, let parsedOS = OffSpeedConformOption(rawValue: rawOS) {
+            offSpeedConform = parsedOS
+        }
+        if let tc = saved.enableTimecodeTrack { enableTimecodeTrack = tc }
+        if let rawPM = saved.blackProMistLevelRaw, let parsedPM = BlackProMistLevel(rawValue: rawPM) {
+            blackProMistLevel = parsedPM
+        }
+        if let bakePM = saved.blackProMistBakeToRecord { blackProMistBakeToRecord = bakePM }
+        if let rawAC = saved.audioCodecRaw, let parsedAC = AudioCodecOption(rawValue: rawAC) {
+            audioCodec = parsedAC
+        }
+        if let autoLvl = saved.audioAutoLevel { audioAutoLevel = autoLvl }
+        if let rawLC = saved.audioLowCutRaw, let parsedLC = AudioLowCutOption(rawValue: rawLC) {
+            audioLowCut = parsedLC
+        }
+        if let lim = saved.enableAudioLimiter { enableAudioLimiter = lim }
+        if let mon = saved.enableHeadphoneMonitor { enableHeadphoneMonitor = mon }
+        if let mix = saved.mixBackgroundMusic { mixBackgroundMusic = mix }
+        if let hor = saved.showVirtualHorizon { showVirtualHorizon = hor }
+        if let vol = saved.enableVolumeButtonRecord { enableVolumeButtonRecord = vol }
+        if let dimSec = saved.autoDimOLEDAfterSeconds { autoDimOLEDAfterSeconds = dimSec }
+        if let rfDur = saved.rackFocusDuration { rackFocusDuration = min(max(rfDur, 0.5), 3.0) }
+    }
+
+    // MARK: - Custom Camera Presets (C1 / C2 / C3)
+
+    private static func presetKey(slot: Int) -> String {
+        "opengatecam.cameraPreset.C\(slot)"
+    }
+
+    func refreshSavedPresetSlots() {
+        var found = Set<Int>()
+        for slot in 1...3 {
+            if UserDefaults.standard.data(forKey: Self.presetKey(slot: slot)) != nil {
+                found.insert(slot)
+            }
+        }
+        savedPresetSlots = found
+    }
+
+    func saveCameraPreset(slot: Int) {
+        guard (1...3).contains(slot) else { return }
+        let snapshot = makeCurrentSettingsSnapshot()
+        if let data = try? JSONEncoder().encode(snapshot) {
+            UserDefaults.standard.set(data, forKey: Self.presetKey(slot: slot))
+            refreshSavedPresetSlots()
+            showTemporaryStatus("Preset C\(slot) tersimpan.")
+        }
+    }
+
+    func loadCameraPreset(slot: Int) {
+        guard !isRecording,
+              (1...3).contains(slot),
+              let data = UserDefaults.standard.data(forKey: Self.presetKey(slot: slot)),
+              let saved = try? JSONDecoder().decode(PersistedAppSettings.self, from: data) else {
+            showTemporaryWarning("Preset C\(slot) belum diisi.")
+            return
+        }
+        applySettingsSnapshot(saved)
+        targetFocalLengthMM = selectedLens.nativeFocalLengthMM
+        syncDigitalZoomFactor()
+        gyroEISController.setLevel(gyroEISLevel)
+        audioManager.setAutoLevelEnabled(audioAutoLevel)
+        audioManager.setGainTrimDB(audioGainTrimDB)
+        audioManager.setLowCutOption(audioLowCut)
+        audioManager.setLimiterEnabled(enableAudioLimiter)
+        audioManager.setHeadphoneMonitorEnabled(enableHeadphoneMonitor)
+        audioManager.setMixBackgroundMusicEnabled(mixBackgroundMusic)
+        reconfigureCamera()
+        syncPipelineRenderConfig()
+        savePersistedSettings()
+        showTemporaryStatus("Preset C\(slot) dimuat.")
+    }
+
+    func clearCameraPreset(slot: Int) {
+        guard (1...3).contains(slot) else { return }
+        UserDefaults.standard.removeObject(forKey: Self.presetKey(slot: slot))
+        refreshSavedPresetSlots()
+        showTemporaryStatus("Preset C\(slot) dihapus.")
     }
 
     // MARK: - Subsystem Wiring
@@ -561,6 +726,12 @@ final class AppState: ObservableObject {
 
         eis.onNewMotionSample = { sample in
             gcsv.appendMotionSample(sample)
+        }
+
+        eis.onHorizonUpdate = { [weak self] rollDeg, pitchDeg in
+            guard let self, self.showVirtualHorizon else { return }
+            self.horizonRollDegrees = rollDeg
+            self.horizonPitchDegrees = pitchDeg
         }
 
         writer.onFirstVideoFramePTS = { ptsSeconds in
@@ -645,9 +816,9 @@ final class AppState: ObservableObject {
         }
 
         cameraEngine.onAudioSampleBuffer = { sampleBuffer in
-            audio.processAudioSampleBuffer(sampleBuffer)
+            let processed = audio.processAndFilterAudioSampleBuffer(sampleBuffer)
             if writer.isRecording {
-                writer.appendAudio(sampleBuffer: sampleBuffer)
+                writer.appendAudio(sampleBuffer: processed)
             }
         }
 
@@ -696,11 +867,14 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 self.audioInputs = snapshot.inputs
                 self.activeAudioInputName = snapshot.activeDisplayName
+                self.compactAudioInputName = snapshot.compactDisplayName
                 self.audioDataSources = snapshot.dataSources
                 self.selectedAudioDataSourceID = snapshot.selectedDataSourceID
                 self.isAllMicsAudioMode = snapshot.isAllMicsMode
                 self.supportedPolarPatterns = snapshot.supportedPolarPatterns
                 self.selectedPolarPattern = snapshot.selectedPolarPattern
+                self.isHeadphoneOutputConnected = snapshot.isHeadphoneOutputConnected
+                self.activeAudioOutputName = snapshot.activeOutputName
                 if let warn = snapshot.hotPlugWarning {
                     self.showTemporaryWarning(warn)
                 }
@@ -761,10 +935,16 @@ final class AppState: ObservableObject {
         let orient = currentInterfaceOrientation()
         audioManager.configureSession(sampleRate: 48_000)
         audioManager.updateInterfaceOrientation(orient)
+        audioManager.setAutoLevelEnabled(audioAutoLevel)
         audioManager.setGainTrimDB(audioGainTrimDB)
+        audioManager.setLowCutOption(audioLowCut)
+        audioManager.setLimiterEnabled(enableAudioLimiter)
+        audioManager.setHeadphoneMonitorEnabled(enableHeadphoneMonitor)
+        audioManager.setMixBackgroundMusicEnabled(mixBackgroundMusic)
         if isAllMicsAudioMode {
             audioManager.selectAllMicsAutoStereo()
         }
+        externalMonitorManager.startObserving(pipeline: metalPipeline)
         gyroEISController.setInterfaceOrientation(orient)
         gyroEISController.startUpdates()
         startCameraSession()
@@ -1470,6 +1650,8 @@ final class AppState: ObservableObject {
             cfg.colorMetadata = colorMetadata
             cfg.enableGammaAssist = enableGammaAssist
             cfg.isoDigitalGain = activeISODigitalGain
+            cfg.proMistLevel = blackProMistLevel
+            cfg.proMistBakeToRecord = blackProMistBakeToRecord
             cfg.mirrorFrontPreview = mirrorFrontPreview
             cfg.isFrontCamera = selectedLens.isFront
             cfg.lutMode = lutMode
@@ -1504,10 +1686,144 @@ final class AppState: ObservableObject {
         audioManager.setGainTrimDB(db)
     }
 
-    // MARK: - Recording Control
+    func setAudioAutoLevel(_ enabled: Bool) {
+        audioAutoLevel = enabled
+        audioManager.setAutoLevelEnabled(enabled)
+    }
+
+    func setAudioLowCut(_ option: AudioLowCutOption) {
+        audioLowCut = option
+        audioManager.setLowCutOption(option)
+    }
+
+    func setAudioLimiter(_ enabled: Bool) {
+        enableAudioLimiter = enabled
+        audioManager.setLimiterEnabled(enabled)
+    }
+
+    func setHeadphoneMonitor(_ enabled: Bool) {
+        enableHeadphoneMonitor = enabled
+        audioManager.setHeadphoneMonitorEnabled(enabled)
+    }
+
+    func setMixBackgroundMusic(_ enabled: Bool) {
+        mixBackgroundMusic = enabled
+        audioManager.setMixBackgroundMusicEnabled(enabled)
+    }
+
+    // MARK: - Rack Focus Otomatis A <-> B (Cubic-Bezier)
+
+    func setRackFocusPointA() {
+        guard deviceBounds.supportsManualFocus else {
+            showTemporaryWarning("Lensa \(selectedLens.focalLengthLabel) fixed-focus (pakai 26mm / 52mm).")
+            return
+        }
+        let pos = manualParams.isFocusManual ? manualParams.focusLensPosition : liveFocusPosition
+        rackFocusPointA = pos
+        rackFocusAtB = false
+        showTemporaryStatus(String(format: "Rack Focus A disimpan (%.2f)", pos))
+    }
+
+    func setRackFocusPointB() {
+        guard deviceBounds.supportsManualFocus else {
+            showTemporaryWarning("Lensa \(selectedLens.focalLengthLabel) fixed-focus (pakai 26mm / 52mm).")
+            return
+        }
+        let pos = manualParams.isFocusManual ? manualParams.focusLensPosition : liveFocusPosition
+        rackFocusPointB = pos
+        rackFocusAtB = true
+        showTemporaryStatus(String(format: "Rack Focus B disimpan (%.2f)", pos))
+    }
+
+    func clearRackFocusPoints() {
+        stopRackFocusAnimation()
+        rackFocusPointA = nil
+        rackFocusPointB = nil
+        rackFocusAtB = false
+    }
+
+    func triggerRackFocusPull() {
+        guard deviceBounds.supportsManualFocus else { return }
+        guard let ptA = rackFocusPointA, let ptB = rackFocusPointB else {
+            showTemporaryWarning("Set dulu titik Fokus A dan B di panel Focus.")
+            return
+        }
+        let currentPos = manualParams.isFocusManual ? manualParams.focusLensPosition : liveFocusPosition
+        let targetIsB = !rackFocusAtB
+        let dest = targetIsB ? ptB : ptA
+
+        subjectTracker.stopTracking()
+        manualParams.focusAreaMode = .manual
+        manualParams.isFocusManual = true
+        manualParams.focusLensPosition = currentPos
+
+        rackAnimFromPos = currentPos
+        rackAnimToPos = dest
+        rackAnimStartTime = CACurrentMediaTime()
+        rackFocusAtB = targetIsB
+        isRackFocusRunning = true
+
+        stopRackFocusDisplayLinkOnly()
+        let proxy = ZoomDisplayLinkProxy { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.stepRackFocusAnimation()
+            }
+        }
+        let link = CADisplayLink(target: proxy, selector: #selector(ZoomDisplayLinkProxy.onDisplayLinkTick))
+        link.add(to: .main, forMode: .common)
+        rackDisplayLinkProxy = proxy
+        rackDisplayLink = link
+    }
+
+    private func stepRackFocusAnimation() {
+        let elapsed = CACurrentMediaTime() - rackAnimStartTime
+        let duration = max(rackFocusDuration, 0.25)
+        let t = min(max(elapsed / duration, 0.0), 1.0)
+        // Smooth Cinema S-curve Cubic-Bezier (ease-in-out)
+        let eased = t * t * (3.0 - 2.0 * t)
+        let pos = rackAnimFromPos + (rackAnimToPos - rackAnimFromPos) * Float(eased)
+        manualParams.focusLensPosition = min(max(pos, 0.0), 1.0)
+        cameraEngine.applyFocusOnly(manualParams)
+
+        if t >= 1.0 {
+            stopRackFocusAnimation()
+        }
+    }
+
+    private func stopRackFocusDisplayLinkOnly() {
+        rackDisplayLink?.invalidate()
+        rackDisplayLink = nil
+        rackDisplayLinkProxy = nil
+    }
+
+    func stopRackFocusAnimation() {
+        stopRackFocusDisplayLinkOnly()
+        isRackFocusRunning = false
+    }
+
+    // MARK: - Recording Control (Crash-Safe 5s + Pause/Resume + Off-Speed + tmcd)
 
     func toggleRecording() {
         if isRecording { stopRecording() } else { startRecording() }
+    }
+
+    func togglePauseRecording() {
+        guard isRecording else { return }
+        if isRecordingPaused {
+            videoWriter.resume()
+            recordingStartDate = Date()
+            isRecordingPaused = false
+            showTemporaryStatus("Lanjut rekam (Resume)")
+        } else {
+            if let start = recordingStartDate {
+                accumulatedRecordedSeconds += Date().timeIntervalSince(start)
+            }
+            recordingStartDate = nil
+            videoWriter.pause()
+            isRecordingPaused = true
+            isOLEDDimmed = false
+            showTemporaryStatus("Rekaman dijeda (Paused)")
+        }
     }
 
     private func startRecording() {
@@ -1539,6 +1855,9 @@ final class AppState: ObservableObject {
             bitrateMbps: bitrateMbps,
             gopLength: gopLength,
             targetFPS: targetFPS,
+            offSpeedConformFPS: effectiveOffSpeedConformFPS,
+            audioCodec: audioCodec,
+            enableTimecodeTrack: enableTimecodeTrack,
             colorMetadata: colorMetadata,
             fileMetadata: fileMeta,
             recommendedAudioSettings: cameraEngine.recommendedAudioSettings(for: container.avFileType)
@@ -1570,8 +1889,11 @@ final class AppState: ObservableObject {
 
             try videoWriter.start(configuration: config)
             isRecording = true
+            isRecordingPaused = false
+            isOLEDDimmed = false
             isGCSVRecordingActive = shouldLogGCSV
             droppedFrameCount = 0
+            accumulatedRecordedSeconds = 0
             recordingDuration = 0
             recordingStartDate = Date()
             activeRecordingClipName = clip.fileName
@@ -1600,6 +1922,9 @@ final class AppState: ObservableObject {
 
         stopRecordingTimer()
         isRecording = false
+        isRecordingPaused = false
+        isOLEDDimmed = false
+        accumulatedRecordedSeconds = 0
         let wasLoggingGCSV = isGCSVRecordingActive
         isGCSVRecordingActive = false
         let shouldExportPhotos = autoExportToPhotos
@@ -1777,9 +2102,18 @@ final class AppState: ObservableObject {
         recordingTimer?.invalidate()
         recordingTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, let start = self.recordingStartDate else { return }
-                self.recordingDuration = Date().timeIntervalSince(start)
+                guard let self else { return }
+                let segmentElapsed = self.recordingStartDate.map { Date().timeIntervalSince($0) } ?? 0
+                let total = self.accumulatedRecordedSeconds + segmentElapsed
+                self.recordingDuration = total
                 self.storageSummary = self.clipStore.storageSummary(bitrateMbps: self.bitrateMbps)
+
+                if self.autoDimOLEDAfterSeconds > 0,
+                   !self.isRecordingPaused,
+                   !self.isOLEDDimmed,
+                   segmentElapsed >= Double(self.autoDimOLEDAfterSeconds) {
+                    self.isOLEDDimmed = true
+                }
             }
         }
     }
@@ -1864,11 +2198,11 @@ final class AppState: ObservableObject {
     }
 
     static var appShortVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.3"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
     }
 
     static var appBuildNumber: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "12"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "13"
     }
 
     static var appVersionDisplay: String {

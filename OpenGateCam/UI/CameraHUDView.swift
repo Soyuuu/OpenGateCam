@@ -1,3 +1,4 @@
+import AVKit
 import SwiftUI
 import UIKit
 
@@ -64,6 +65,14 @@ struct CameraHUDView: View {
             MediaBrowserView(appState: appState)
                 .preferredColorScheme(.dark)
         }
+        .overlay {
+            if appState.isOLEDDimmed {
+                oledDimmerOverlay
+            }
+        }
+        .modifier(HardwareCaptureTriggerModifier(isEnabled: appState.enableVolumeButtonRecord) {
+            appState.toggleRecording()
+        })
     }
 
     // MARK: - Main Viewfinder Pane
@@ -128,6 +137,15 @@ struct CameraHUDView: View {
                 guide: appState.frameGuide,
                 sourceAspectRatio: sourceAspectRatio
             )
+
+            // Virtual Horizon / Electronic Level (100 Hz CoreMotion)
+            if appState.showVirtualHorizon {
+                HorizonLevelOverlayView(
+                    rollDegrees: appState.horizonRollDegrees,
+                    pitchDegrees: appState.horizonPitchDegrees
+                )
+                .allowsHitTesting(false)
+            }
 
             // Top & Bottom Subtle Vignettes
             VStack(spacing: 0) {
@@ -536,6 +554,46 @@ struct CameraHUDView: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
                     .background(Color.orange)
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+            }
+
+            if appState.isOffSpeedSlowMoActive {
+                Text("SLO-MO \(appState.offSpeedConform.shortLabel)")
+                    .font(.system(size: 8, weight: .heavy, design: .monospaced))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.cyan)
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+            }
+
+            if appState.blackProMistLevel != .off {
+                Text("MIST \(appState.blackProMistLevel.shortLabel)")
+                    .font(.system(size: 8, weight: .heavy, design: .monospaced))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.pink.opacity(0.9))
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+            }
+
+            if appState.isRecordingPaused {
+                Text("PAUSED")
+                    .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.yellow)
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+            }
+
+            if appState.externalMonitorManager.isExternalConnected {
+                Text("HDMI CLEAN")
+                    .font(.system(size: 8, weight: .heavy, design: .monospaced))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.green)
                     .clipShape(RoundedRectangle(cornerRadius: 3))
             }
 
@@ -1197,6 +1255,49 @@ struct CameraHUDView: View {
                     }
                     .buttonStyle(.plain)
                 }
+
+                // Rack Focus A <-> B (Cubic-Bezier Smooth Transition on 26mm / 52mm)
+                if appState.deviceBounds.supportsManualFocus {
+                    Divider().frame(width: 84).background(Color.white.opacity(0.2))
+                    HStack(spacing: 3) {
+                        Button {
+                            appState.setRackFocusPointA()
+                        } label: {
+                            Text(appState.rackFocusPointA == nil ? "SET A" : "A ✓")
+                                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                .foregroundColor(.white)
+                                .frame(width: 42, height: 21)
+                                .background(appState.rackFocusPointA != nil ? Color.cyan.opacity(0.75) : Color.white.opacity(0.12))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            appState.setRackFocusPointB()
+                        } label: {
+                            Text(appState.rackFocusPointB == nil ? "SET B" : "B ✓")
+                                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                .foregroundColor(.white)
+                                .frame(width: 42, height: 21)
+                                .background(appState.rackFocusPointB != nil ? Color.cyan.opacity(0.75) : Color.white.opacity(0.12))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        appState.triggerRackFocusPull()
+                    } label: {
+                        Text(appState.isRackFocusRunning ? "PULLING..." : (appState.rackFocusAtB ? "PULL → A" : "PULL → B"))
+                            .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                            .foregroundColor(.black)
+                            .frame(width: 87, height: 22)
+                            .background((appState.rackFocusPointA != nil && appState.rackFocusPointB != nil) ? Color.cyan : Color.white.opacity(0.25))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(appState.rackFocusPointA == nil || appState.rackFocusPointB == nil)
+                }
             }
         }
     }
@@ -1304,9 +1405,14 @@ struct CameraHUDView: View {
                 }
             }
 
-            panelChip(title: "GDA 709", isSelected: appState.enableGammaAssist, activeColor: .yellow) {
-                appState.enableGammaAssist.toggle()
-                appState.syncPipelineRenderConfig()
+            HStack(spacing: 4) {
+                panelChip(title: "LEVEL", isSelected: appState.showVirtualHorizon, activeColor: .green) {
+                    appState.showVirtualHorizon.toggle()
+                }
+                panelChip(title: "GDA 709", isSelected: appState.enableGammaAssist, activeColor: .yellow) {
+                    appState.enableGammaAssist.toggle()
+                    appState.syncPipelineRenderConfig()
+                }
             }
             panelChip(title: "ZEBRA", isSelected: appState.enableZebra, activeColor: bmBlue) {
                 appState.enableZebra.toggle()
@@ -1339,6 +1445,28 @@ struct CameraHUDView: View {
                 }
             }
             .frame(width: 112)
+
+            // Quick C1 / C2 / C3 Camera Preset Recall
+            if !appState.savedPresetSlots.isEmpty && !appState.isRecording {
+                Divider().frame(width: 96).background(Color.white.opacity(0.2))
+                HStack(spacing: 4) {
+                    ForEach(1...3, id: \.self) { slot in
+                        let exists = appState.savedPresetSlots.contains(slot)
+                        Button {
+                            appState.loadCameraPreset(slot: slot)
+                        } label: {
+                            Text("C\(slot)")
+                                .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                                .foregroundColor(exists ? .black : .white.opacity(0.35))
+                                .frame(width: 34, height: 22)
+                                .background(exists ? Color.cyan : Color.white.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!exists)
+                    }
+                }
+            }
         }
     }
 
@@ -1543,12 +1671,44 @@ struct CameraHUDView: View {
 
             Spacer(minLength: 4)
 
-            internalStorageCard
+            HStack(spacing: 6) {
+                if appState.isRecording {
+                    // Pause / Resume Recording Button (1-File Stitching)
+                    Button {
+                        appState.togglePauseRecording()
+                    } label: {
+                        Image(systemName: appState.isRecordingPaused ? "play.fill" : "pause.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(appState.isRecordingPaused ? .black : .white)
+                            .frame(width: 28, height: 28)
+                            .background(appState.isRecordingPaused ? Color.yellow : Color.black.opacity(0.65))
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(Color.white.opacity(0.35), lineWidth: 0.8))
+                    }
+                    .buttonStyle(.plain)
+
+                    // 1-Tap OLED Dimmer Button (Battery & Thermal Saver)
+                    Button {
+                        appState.isOLEDDimmed = true
+                    } label: {
+                        Image(systemName: "moon.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.white.opacity(0.85))
+                            .frame(width: 28, height: 28)
+                            .background(Color.black.opacity(0.65))
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(Color.white.opacity(0.28), lineWidth: 0.8))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                internalStorageCard
+            }
 
             Spacer(minLength: 4)
 
             AudioMeterView(
-                micName: appState.activeAudioInputName,
+                micName: appState.compactAudioInputName,
                 levels: appState.audioMeterLevels
             ) {
                 togglePanel(.audioQuick)
@@ -1556,54 +1716,39 @@ struct CameraHUDView: View {
         }
     }
 
+    // Compact Storage Pill (Minimal Footprint)
     private var internalStorageCard: some View {
         Button {
             showMediaBrowser = true
         } label: {
-            HStack(spacing: 9) {
-                Image(systemName: "iphone")
-                    .font(.system(size: 22, weight: .light))
-                    .foregroundColor(.white.opacity(0.85))
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text("Internal Storage")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.8))
-                        Text(appState.activeRecordingClipName ?? appState.nextClipFileName)
-                            .font(.system(size: 8, weight: .bold, design: .monospaced))
-                            .foregroundColor(appState.isRecording ? .red : .white.opacity(0.55))
-                    }
-
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 5) {
                     Text(AppState.formatStorageDuration(appState.storageSummary.remainingDuration))
-                        .font(.system(size: 15, weight: .bold, design: .monospaced))
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                         .foregroundColor(.white)
-
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Color.white.opacity(0.22))
-                            Capsule()
-                                .fill(appState.storageSummary.usedFraction > 0.9 ? Color.red : bmBlue)
-                                .frame(width: geo.size.width * CGFloat(appState.storageSummary.usedFraction))
-                        }
-                    }
-                    .frame(width: 108, height: 3.5)
-
-                    HStack {
-                        Text("\(appState.storageSummary.usedPercentInt)%")
-                        Spacer()
-                        Text("\(appState.storageSummary.freeGBText) free")
-                    }
-                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.75))
-                    .frame(width: 108)
+                    Text("•")
+                        .font(.system(size: 9))
+                        .foregroundColor(.white.opacity(0.45))
+                    Text(appState.storageSummary.freeGBText)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.78))
                 }
+
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.22))
+                        Capsule()
+                            .fill(appState.storageSummary.usedFraction > 0.9 ? Color.red : bmBlue)
+                            .frame(width: geo.size.width * CGFloat(appState.storageSummary.usedFraction))
+                    }
+                }
+                .frame(width: 106, height: 3)
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .background(Color.black.opacity(0.62))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+            .background(Color.black.opacity(0.52))
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 0.7))
         }
         .buttonStyle(.plain)
     }
@@ -1855,6 +2000,92 @@ struct CameraHUDView: View {
 
     private func formatFPSCompact(_ fps: Double) -> String {
         abs(fps.rounded() - fps) < 0.05 ? "\(Int(fps.rounded()))" : String(format: "%.2f", fps)
+    }
+
+    // MARK: - OLED Pure-Black Dimmer Overlay (Thermal & Battery Saver During Long Takes)
+
+    private var oledDimmerOverlay: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(Color.red.opacity(0.65))
+                        .frame(width: 8, height: 8)
+                    Text(appState.formattedTimecode)
+                        .font(.system(size: 20, weight: .semibold, design: .monospaced))
+                        .foregroundColor(Color.red.opacity(0.65))
+                }
+                Text("OLED DIM MODE • Tap layar untuk bangun")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(Color.white.opacity(0.28))
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            appState.isOLEDDimmed = false
+        }
+    }
+}
+
+// MARK: - Hardware Volume / Bluetooth / AirPods Remote Shutter Trigger (iOS 17.2+ Official API)
+
+private struct HardwareCaptureTriggerModifier: ViewModifier {
+    let isEnabled: Bool
+    let onTrigger: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 17.2, *) {
+            content.onCameraCaptureEvent(isEnabled: isEnabled) { event in
+                if event.phase == .ended {
+                    onTrigger()
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Virtual Horizon / Electronic Level Overlay (100 Hz CoreMotion)
+
+private struct HorizonLevelOverlayView: View {
+    let rollDegrees: Float
+    let pitchDegrees: Float
+
+    var body: some View {
+        let isLevel = abs(rollDegrees) <= 1.2
+        let accent: Color = isLevel ? Color.green : Color.white.opacity(0.75)
+
+        ZStack {
+            // Fixed center reference ticks
+            HStack(spacing: 84) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.45))
+                    .frame(width: 14, height: 1.5)
+                Rectangle()
+                    .fill(Color.white.opacity(0.45))
+                    .frame(width: 14, height: 1.5)
+            }
+
+            // Live rotating horizon bar
+            Rectangle()
+                .fill(accent)
+                .frame(width: 72, height: isLevel ? 2.0 : 1.3)
+                .rotationEffect(.degrees(Double(-rollDegrees)))
+                .shadow(color: .black.opacity(0.8), radius: 2)
+
+            if !isLevel {
+                Text(String(format: "%+.0f°", rollDegrees))
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.85))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Color.black.opacity(0.55))
+                    .clipShape(Capsule())
+                    .offset(y: 18)
+            }
+        }
     }
 }
 

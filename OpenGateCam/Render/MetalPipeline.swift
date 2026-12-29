@@ -44,6 +44,40 @@ enum ViewfinderResolutionOption: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+// MARK: - Digital Black Pro-Mist Highlight Bloom Option
+
+enum BlackProMistLevel: String, CaseIterable, Identifiable, Codable, Sendable {
+    case off
+    case subtle
+    case medium
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .subtle: return "1/8 (Subtle)"
+        case .medium: return "1/4 (Medium)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .off: return "OFF"
+        case .subtle: return "1/8"
+        case .medium: return "1/4"
+        }
+    }
+
+    var shaderStrength: Float {
+        switch self {
+        case .off: return 0.0
+        case .subtle: return 0.24
+        case .medium: return 0.45
+        }
+    }
+}
+
 // MARK: - Peaking Color Option
 
 enum FocusPeakingColor: String, CaseIterable, Identifiable, Sendable {
@@ -114,7 +148,7 @@ struct PipelineUniforms {
     var isRecordPass: UInt32
     var useBT2020YCbCr: UInt32
     var isoDigitalGain: Float
-    var _pad0: UInt32
+    var proMistStrength: Float
     var _pad1: UInt32
     var _pad2: UInt32
 }
@@ -127,6 +161,8 @@ struct PipelineRenderConfig {
     var colorMetadata: ColorMetadataTag = .displayP3
     var enableGammaAssist: Bool = true
     var isoDigitalGain: Float = 1.0
+    var proMistLevel: BlackProMistLevel = .off
+    var proMistBakeToRecord: Bool = false
     var mirrorFrontPreview: Bool = true
     var isFrontCamera: Bool = false
     var lutMode: LUTApplicationMode = .off
@@ -168,6 +204,7 @@ final class MetalPipeline: NSObject {
     private var renderConfig = PipelineRenderConfig()
 
     private weak var attachedPreviewView: MTKView?
+    private weak var attachedExternalView: MTKView?
     private var pendingPreviewDraw = false
 
     private var recordFrameCounter: UInt64 = 0
@@ -263,21 +300,30 @@ final class MetalPipeline: NSObject {
         stateLock.unlock()
     }
 
+    func attachExternalView(_ view: MTKView?) {
+        stateLock.lock()
+        attachedExternalView = view
+        stateLock.unlock()
+    }
+
     func requestPreviewRedraw() {
         stateLock.lock()
-        guard !pendingPreviewDraw, let view = attachedPreviewView else {
+        let mainView = attachedPreviewView
+        let extView = attachedExternalView
+        guard !pendingPreviewDraw, (mainView != nil || extView != nil) else {
             stateLock.unlock()
             return
         }
         pendingPreviewDraw = true
         stateLock.unlock()
 
-        DispatchQueue.main.async { [weak self, weak view] in
+        DispatchQueue.main.async { [weak self, weak mainView, weak extView] in
             guard let self else { return }
             self.stateLock.lock()
             self.pendingPreviewDraw = false
             self.stateLock.unlock()
-            view?.setNeedsDisplay()
+            mainView?.setNeedsDisplay()
+            extView?.setNeedsDisplay()
         }
     }
 
@@ -564,7 +610,7 @@ final class MetalPipeline: NSObject {
             isRecordPass: isRecordPass ? 1 : 0,
             useBT2020YCbCr: useBT2020 ? 1 : 0,
             isoDigitalGain: max(cfg.isoDigitalGain, 1.0),
-            _pad0: 0,
+            proMistStrength: (!isRecordPass || cfg.proMistBakeToRecord) ? cfg.proMistLevel.shaderStrength : 0.0,
             _pad1: 0,
             _pad2: 0
         )
@@ -679,6 +725,7 @@ extension MetalPipeline: MTKViewDelegate {
             let enablePreviewLUT = (cfg.lutMode != .off) && (cfg.activeLUT != nil)
             let lutTexture = enablePreviewLUT ? (cfg.activeLUT?.texture ?? dummyLUT3D) : dummyLUT3D
 
+            let isExternalCleanFeed = (view === attachedExternalView)
             var previewUniforms = buildUniforms(
                 cfg: cfg,
                 homography: homography,
@@ -692,6 +739,11 @@ extension MetalPipeline: MTKViewDelegate {
                 temporalWeight: 0.0,
                 isRecordPass: false
             )
+            if isExternalCleanFeed {
+                previewUniforms.enableZebra = 0
+                previewUniforms.enablePeaking = 0
+                previewUniforms.enableFalseColor = 0
+            }
 
             renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
             renderPassDescriptor.colorAttachments[0].loadAction = .clear
@@ -706,8 +758,8 @@ extension MetalPipeline: MTKViewDelegate {
                 encoder.endEncoding()
             }
 
-            // 320x240 downscaled Scopes pass (~15 Hz, clean signal)
-            let runScopes = scopesEngine.shouldSampleNow(currentTime: CACurrentMediaTime())
+            // 320x240 downscaled Scopes pass (~15 Hz, clean signal — main viewfinder only)
+            let runScopes = !isExternalCleanFeed && scopesEngine.shouldSampleNow(currentTime: CACurrentMediaTime())
             if runScopes {
                 var scopeUniforms = previewUniforms
                 scopeUniforms.uvScale = SIMD2<Float>(1.0, 1.0)

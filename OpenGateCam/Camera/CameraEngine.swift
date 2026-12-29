@@ -460,8 +460,18 @@ final class CameraEngine: NSObject {
             if let audioDevice = AVCaptureDevice.default(for: .audio),
                let newInput = try? AVCaptureDeviceInput(device: audioDevice),
                self.session.canAddInput(newInput) {
+                Self.configureHardwareStereoIfAvailable(on: newInput)
                 self.session.addInput(newInput)
                 self.currentAudioInput = newInput
+            }
+        }
+    }
+
+    /// Uses iOS 18+ `multichannelAudioMode = .stereo` when available to lock true hardware stereo mic capture.
+    private static func configureHardwareStereoIfAvailable(on audioInput: AVCaptureDeviceInput) {
+        if #available(iOS 18.0, *) {
+            if audioInput.isMultichannelAudioModeSupported(.stereo) {
+                audioInput.multichannelAudioMode = .stereo
             }
         }
     }
@@ -604,13 +614,16 @@ final class CameraEngine: NSObject {
             ]
         }
 
-        // 3. Audio input & output
+        // 3. Audio input & output (iOS 18+ hardware stereo multichannelAudioMode when available)
         if currentAudioInput == nil,
            let audioDevice = AVCaptureDevice.default(for: .audio),
            let audioInput = try? AVCaptureDeviceInput(device: audioDevice),
            session.canAddInput(audioInput) {
+            Self.configureHardwareStereoIfAvailable(on: audioInput)
             session.addInput(audioInput)
             currentAudioInput = audioInput
+        } else if let existingAudio = currentAudioInput {
+            Self.configureHardwareStereoIfAvailable(on: existingAudio)
         }
 
         if !session.outputs.contains(audioDataOutput) {
@@ -681,7 +694,11 @@ final class CameraEngine: NSObject {
         }
 
         isConfigured = true
-        let fpsPresets = FormatCatalog.supportedFPSPresets(for: chosenPair.format)
+        let fpsPresets = FormatCatalog.supportedFPSPresets(
+            for: device,
+            mode: mode,
+            activeFormat: chosenPair.format
+        )
 
         return CameraConfigurationSnapshot(
             lens: lens,

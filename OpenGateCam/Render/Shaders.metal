@@ -42,7 +42,7 @@ struct PipelineUniforms {
     uint isRecordPass;          // offset 248 (4 bytes)
     uint useBT2020YCbCr;        // offset 252 (4 bytes)
     float isoDigitalGain;       // offset 256 (4 bytes) - linear gain >1.0 for Expandable ISO (up to 25600)
-    uint _pad0;                 // offset 260 (4 bytes)
+    float proMistStrength;      // offset 260 (4 bytes) - Digital Black Pro-Mist linear highlight bloom strength
     uint _pad1;                 // offset 264 (4 bytes)
     uint _pad2;                 // offset 268 (4 bytes)
 };                              // Total: 272 bytes, align 16
@@ -195,7 +195,37 @@ inline float3 applyLUT3D(
     return clamp(lutTex.sample(trilinear, uvw, level(0.0f)).rgb, 0.0f, 1.0f);
 }
 
-// Shared single-pass color evaluation (Zoom/EIS -> Scale -> Temporal Blend -> Log -> 3D LUT / Gamma Assist)
+inline float3 sampleProMistBloom(
+    texture2d<float, access::sample> lumaTex,
+    texture2d<float, access::sample> chromaTex,
+    sampler s,
+    float2 uv,
+    float2 sourceSize,
+    uint isFullRange
+) {
+    float2 px = 1.0f / max(sourceSize, float2(1.0f));
+    const float2 dirs[8] = {
+        float2( 1.0f,  0.0f), float2(-1.0f,  0.0f),
+        float2( 0.0f,  1.0f), float2( 0.0f, -1.0f),
+        float2( 0.707f,  0.707f), float2(-0.707f,  0.707f),
+        float2( 0.707f, -0.707f), float2(-0.707f, -0.707f)
+    };
+
+    float3 accum = float3(0.0f);
+    for (int i = 0; i < 8; i++) {
+        float r = (i < 4) ? 5.5f : 13.0f;
+        float2 su = clamp(uv + dirs[i] * px * r, float2(0.0f), float2(1.0f));
+        float yS = lumaTex.sample(s, su, level(0.0f)).r;
+        float2 cS = chromaTex.sample(s, su, level(0.0f)).rg;
+        float3 linS = linearizeRec709(ycbcrToRGB(yS, cS, isFullRange));
+        float lum = dot(linS, float3(0.2126f, 0.7152f, 0.0722f));
+        float mask = smoothstep(0.55f, 1.0f, lum);
+        accum += linS * mask;
+    }
+    return (accum / 8.0f) * float3(1.05f, 0.99f, 0.94f);
+}
+
+// Shared single-pass color evaluation (Zoom/EIS -> Scale -> Temporal Blend -> Pro-Mist -> Log -> 3D LUT / Gamma Assist)
 inline float3 evaluateColorPipeline(
     float2 frameUV,
     texture2d<float, access::sample> lumaTex,
@@ -223,15 +253,21 @@ inline float3 evaluateColorPipeline(
         baseRec709RGB = mix(prevRGB, baseRec709RGB, u.temporalWeight);
     }
 
-    // Expandable ISO Digital Linear Gain (applied in linear light BEFORE Log / Rec.709 / LUT)
+    // Expandable ISO Digital Linear Gain + Optional Digital Black Pro-Mist (linear light BEFORE Log / Rec.709 / LUT)
     float gain = max(u.isoDigitalGain, 1.0f);
     bool hasDigitalGain = gain > 1.001f;
+    bool hasProMist = u.proMistStrength > 0.001f;
+
+    float3 linearBloom = float3(0.0f);
+    if (hasProMist) {
+        linearBloom = sampleProMistBloom(lumaTex, chromaTex, linearSampler, warpedUV, u.sourceSize, u.isFullRange) * u.proMistStrength;
+    }
 
     // Gamma Display Assist (Preview Only): when shooting Log without a custom LUT,
     // display the clean Rec.709 monitoring image on screen while recording pure Log to disk!
     if (u.isRecordPass == 0u && u.enableLog != 0u && u.enableLUT == 0u && u.logParams.enableGammaAssist != 0u) {
-        if (hasDigitalGain) {
-            return encodeRec709(linearizeRec709(baseRec709RGB) * gain);
+        if (hasDigitalGain || hasProMist) {
+            return encodeRec709((linearizeRec709(baseRec709RGB) + linearBloom) * gain);
         }
         return baseRec709RGB;
     }
@@ -240,15 +276,15 @@ inline float3 evaluateColorPipeline(
 
     // Optional Software Log (Apple Log Rec.2020 or Apple Log 2 Apple Wide Gamut)
     if (u.enableLog != 0u) {
-        float3 lin = linearizeRec709(rgb) * gain;
+        float3 lin = (linearizeRec709(rgb) + linearBloom) * gain;
         float3 targetLin = max(u.gamutMatrix * lin, float3(u.logParams.R0));
         rgb = clamp(float3(
             encodeLogChannel(targetLin.r, u.logParams),
             encodeLogChannel(targetLin.g, u.logParams),
             encodeLogChannel(targetLin.b, u.logParams)
         ), 0.0f, 1.0f);
-    } else if (hasDigitalGain) {
-        rgb = encodeRec709(linearizeRec709(rgb) * gain);
+    } else if (hasDigitalGain || hasProMist) {
+        rgb = encodeRec709((linearizeRec709(rgb) + linearBloom) * gain);
     }
 
     // Optional 3D LUT (.cube)

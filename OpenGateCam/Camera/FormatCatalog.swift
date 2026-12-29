@@ -456,6 +456,31 @@ enum FormatCatalog {
         return available
     }
 
+    /// Returns all FPS presets reachable in the selected capture mode (e.g. unlocks 60/120/240fps in 16:9 1080p).
+    static func supportedFPSPresets(
+        for device: AVCaptureDevice,
+        mode: CaptureMode,
+        activeFormat: AVCaptureDevice.Format
+    ) -> [Double] {
+        guard mode.isSixteenByNinePreset else {
+            return supportedFPSPresets(for: activeFormat)
+        }
+        let targetWidth: Int32 = (mode == .uhd16x9) ? 3840 : 1920
+        let all16x9 = allFormats(for: device).filter { $0.isSixteenByNine && $0.width == targetWidth }
+        let standards: [Double] = [24.0, 25.0, 30.0, 48.0, 50.0, 60.0, 120.0, 240.0]
+        var union = Set<Double>()
+        for opt in all16x9 where opt.id < device.formats.count {
+            let ranges = device.formats[opt.id].videoSupportedFrameRateRanges
+            for fps in standards {
+                if ranges.contains(where: { fps >= $0.minFrameRate - 0.05 && fps <= $0.maxFrameRate + 0.05 }) {
+                    union.insert(fps)
+                }
+            }
+        }
+        let sorted = union.sorted()
+        return sorted.isEmpty ? supportedFPSPresets(for: activeFormat) : sorted
+    }
+
     static func clampedFrameDuration(
         for targetFPS: Double,
         in format: AVCaptureDevice.Format

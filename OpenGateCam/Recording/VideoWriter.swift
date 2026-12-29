@@ -60,6 +60,40 @@ enum GOPLengthOption: Int, CaseIterable, Identifiable, Sendable {
     }
 }
 
+// MARK: - Off-Speed Slow Motion Conform Option (RED / Blackmagic Style)
+
+enum OffSpeedConformOption: String, CaseIterable, Identifiable, Codable, Sendable {
+    case off
+    case fps24
+    case fps30
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .off: return "Off (Normal 1×)"
+        case .fps24: return "Conform to 24 fps (Slow-Mo)"
+        case .fps30: return "Conform to 30 fps (Slow-Mo)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .off: return "1×"
+        case .fps24: return "→24p"
+        case .fps30: return "→30p"
+        }
+    }
+
+    var targetPlaybackFPS: Double? {
+        switch self {
+        case .off: return nil
+        case .fps24: return 24.0
+        case .fps30: return 30.0
+        }
+    }
+}
+
 // MARK: - Rich File Metadata (Readable in Windows Properties, MediaInfo, QuickTime & DaVinci Resolve)
 
 struct VideoFileMetadata: Sendable {
@@ -85,6 +119,9 @@ struct VideoWriterConfiguration {
     let bitrateMbps: Double
     let gopLength: GOPLengthOption
     let targetFPS: Double
+    let offSpeedConformFPS: Double?
+    let audioCodec: AudioCodecOption
+    let enableTimecodeTrack: Bool
     let colorMetadata: ColorMetadataTag
     let fileMetadata: VideoFileMetadata
     let recommendedAudioSettings: [String: Any]?
@@ -127,13 +164,22 @@ final class VideoWriter {
     private var videoInput: AVAssetWriterInput?
     private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var audioInput: AVAssetWriterInput?
+    private var timecodeInput: AVAssetWriterInput?
+    private var timecodeFormatDesc: CMTimeCodeFormatDescription?
+    private var timecodeFPS: Int32 = 24
 
     private var activeClip: ClipDescriptor?
     private var is10BitSession: Bool = false
     private var isWritingFlag: Bool = false
+    private var isPausedFlag: Bool = false
+    private var needsResumeOffsetCalc: Bool = false
     private var hasStartedSession: Bool = false
     private var sessionStartPTS: CMTime = .invalid
-    private var lastVideoPTS: CMTime = .invalid
+    private var lastRawVideoPTS: CMTime = .invalid
+    private var lastWrittenVideoPTS: CMTime = .invalid
+    private var accumulatedPauseOffset: CMTime = .zero
+    private var nominalFrameDuration: CMTime = CMTime(value: 1, timescale: 24)
+    private var offSpeedConformFPS: Double?
     private var writtenVideoFrames: Int = 0
 
     var onFirstVideoFramePTS: ((Double) -> Void)?
@@ -143,6 +189,30 @@ final class VideoWriter {
         let active = isWritingFlag
         lock.unlock()
         return active
+    }
+
+    var isPaused: Bool {
+        lock.lock()
+        let paused = isPausedFlag
+        lock.unlock()
+        return paused
+    }
+
+    func pause() {
+        lock.lock()
+        if isWritingFlag && !isPausedFlag {
+            isPausedFlag = true
+        }
+        lock.unlock()
+    }
+
+    func resume() {
+        lock.lock()
+        if isWritingFlag && isPausedFlag {
+            isPausedFlag = false
+            needsResumeOffsetCalc = true
+        }
+        lock.unlock()
     }
 
     // MARK: - Start Recording
@@ -163,15 +233,18 @@ final class VideoWriter {
         }
 
         let writer = try AVAssetWriter(outputURL: configuration.clip.videoURL, fileType: configuration.fileType)
+        // Crash-Safe Recording: write moof fragments every 5 seconds so sudden power loss/crash never corrupts clip!
+        writer.movieFragmentInterval = CMTime(seconds: 5.0, preferredTimescale: 600)
         writer.metadata = Self.buildAssetMetadata(
             from: configuration.fileMetadata,
             fileType: configuration.fileType
         )
 
+        let effectivePlaybackFPS = configuration.offSpeedConformFPS ?? configuration.targetFPS
         let averageBitRate = Int(configuration.bitrateMbps * 1_000_000.0)
         var compressionProperties: [String: Any] = [
             AVVideoAverageBitRateKey: averageBitRate,
-            AVVideoExpectedSourceFrameRateKey: configuration.targetFPS,
+            AVVideoExpectedSourceFrameRateKey: effectivePlaybackFPS,
             AVVideoMaxKeyFrameIntervalKey: configuration.gopLength.rawValue
         ]
 
@@ -254,16 +327,55 @@ final class VideoWriter {
             sourcePixelBufferAttributes: sourcePixelBufferAttributes
         )
 
-        let audioSettings = Self.resolvedAudioSettings(
-            recommended: configuration.recommendedAudioSettings
-        )
-        let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-        aInput.expectsMediaDataInRealTime = true
-        if writer.canAdd(aInput) {
-            writer.add(aInput)
-            self.audioInput = aInput
+        // Off-Speed Slow-Mo records silent cinema track (matching RED/Blackmagic); normal speed records AAC or 24-bit PCM.
+        if configuration.offSpeedConformFPS == nil {
+            let audioSettings = Self.resolvedAudioSettings(
+                recommended: configuration.recommendedAudioSettings,
+                audioCodec: configuration.audioCodec,
+                fileType: configuration.fileType
+            )
+            let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+            aInput.expectsMediaDataInRealTime = true
+            if writer.canAdd(aInput) {
+                writer.add(aInput)
+                self.audioInput = aInput
+            } else {
+                self.audioInput = nil
+            }
         } else {
             self.audioInput = nil
+        }
+
+        // Optional QuickTime Time-of-Day Timecode Track (`tmcd`, `.mov` only) for 1-click DaVinci Resolve Multi-Cam Sync
+        self.timecodeInput = nil
+        self.timecodeFormatDesc = nil
+        let resolvedTCFPS = max(1, Int32(effectivePlaybackFPS.rounded()))
+        self.timecodeFPS = resolvedTCFPS
+        if configuration.enableTimecodeTrack && configuration.fileType == .mov {
+            var tcDesc: CMTimeCodeFormatDescription?
+            let tcFrameDur = CMTime(value: 1, timescale: resolvedTCFPS)
+            let tcStatus = CMTimeCodeFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault,
+                timeCodeFormatType: kCMTimeCodeFormatType_TimeCode32,
+                frameDuration: tcFrameDur,
+                frameQuanta: UInt32(resolvedTCFPS),
+                flags: 0,
+                extensions: nil,
+                formatDescriptionOut: &tcDesc
+            )
+            if tcStatus == noErr, let desc = tcDesc {
+                let tcInput = AVAssetWriterInput(
+                    mediaType: .timecode,
+                    outputSettings: nil,
+                    sourceFormatHint: desc
+                )
+                tcInput.expectsMediaDataInRealTime = true
+                if writer.canAdd(tcInput) {
+                    writer.add(tcInput)
+                    self.timecodeInput = tcInput
+                    self.timecodeFormatDesc = desc
+                }
+            }
         }
 
         guard writer.startWriting() else {
@@ -275,9 +387,15 @@ final class VideoWriter {
         self.pixelBufferAdaptor = adaptor
         self.activeClip = configuration.clip
         self.is10BitSession = configuration.codec.is10Bit
+        self.offSpeedConformFPS = configuration.offSpeedConformFPS
+        self.nominalFrameDuration = CMTime(seconds: 1.0 / max(configuration.targetFPS, 1.0), preferredTimescale: 600)
         self.hasStartedSession = false
+        self.isPausedFlag = false
+        self.needsResumeOffsetCalc = false
         self.sessionStartPTS = .invalid
-        self.lastVideoPTS = .invalid
+        self.lastRawVideoPTS = .invalid
+        self.lastWrittenVideoPTS = .invalid
+        self.accumulatedPauseOffset = .zero
         self.writtenVideoFrames = 0
         self.isWritingFlag = true
     }
@@ -298,6 +416,7 @@ final class VideoWriter {
 
         lock.lock()
         guard isWritingFlag,
+              !isPausedFlag,
               let writer = assetWriter,
               let vInput = videoInput,
               let adaptor = pixelBufferAdaptor,
@@ -306,7 +425,31 @@ final class VideoWriter {
             return false
         }
 
-        if lastVideoPTS.isValid && CMTimeCompare(pts, lastVideoPTS) <= 0 {
+        if lastRawVideoPTS.isValid && CMTimeCompare(pts, lastRawVideoPTS) <= 0 {
+            lock.unlock()
+            return false
+        }
+
+        if needsResumeOffsetCalc && hasStartedSession && lastRawVideoPTS.isValid {
+            if offSpeedConformFPS == nil {
+                let expectedNext = CMTimeAdd(lastRawVideoPTS, nominalFrameDuration)
+                let pauseDelta = CMTimeSubtract(pts, expectedNext)
+                if CMTimeCompare(pauseDelta, .zero) > 0 {
+                    accumulatedPauseOffset = CMTimeAdd(accumulatedPauseOffset, pauseDelta)
+                }
+            }
+            needsResumeOffsetCalc = false
+        }
+
+        let writePTS: CMTime
+        if let conformFPS = offSpeedConformFPS {
+            let scale = CMTimeScale(max(1000, Int((conformFPS * 1000.0).rounded())))
+            writePTS = CMTime(value: Int64(writtenVideoFrames) * 1000, timescale: scale)
+        } else {
+            writePTS = CMTimeSubtract(pts, accumulatedPauseOffset)
+        }
+
+        if lastWrittenVideoPTS.isValid && CMTimeCompare(writePTS, lastWrittenVideoPTS) <= 0 {
             lock.unlock()
             return false
         }
@@ -337,17 +480,19 @@ final class VideoWriter {
         }
 
         if !hasStartedSession {
-            writer.startSession(atSourceTime: pts)
-            sessionStartPTS = pts
+            writer.startSession(atSourceTime: writePTS)
+            sessionStartPTS = writePTS
             hasStartedSession = true
+            appendWallClockTimecodeSampleLocked(at: writePTS)
             if let cb = onFirstVideoFramePTS {
                 firstPTSCallbackToInvoke = (hostTimeSeconds, cb)
             }
         }
 
-        let appended = adaptor.append(dstBuffer, withPresentationTime: pts)
+        let appended = adaptor.append(dstBuffer, withPresentationTime: writePTS)
         if appended {
-            lastVideoPTS = pts
+            lastRawVideoPTS = pts
+            lastWrittenVideoPTS = writePTS
             writtenVideoFrames += 1
         }
         lock.unlock()
@@ -358,6 +503,75 @@ final class VideoWriter {
         return appended
     }
 
+    private func appendWallClockTimecodeSampleLocked(at pts: CMTime) {
+        guard let tcInput = timecodeInput,
+              let desc = timecodeFormatDesc,
+              tcInput.isReadyForMoreMediaData else {
+            return
+        }
+
+        let now = Date()
+        let cal = Calendar.current
+        let comps = cal.dateComponents([.hour, .minute, .second, .nanosecond], from: now)
+        let h = comps.hour ?? 0
+        let m = comps.minute ?? 0
+        let s = comps.second ?? 0
+        let nano = Double(comps.nanosecond ?? 0) / 1_000_000_000.0
+        let fpsInt = Int(max(1, timecodeFPS))
+        let f = min(fpsInt - 1, max(0, Int((nano * Double(fpsInt)).rounded(.down))))
+        let totalFrames = Int32(((h * 3600 + m * 60 + s) * fpsInt) + f)
+        var bigEndianFrame = totalFrames.bigEndian
+
+        var blockBuffer: CMBlockBuffer?
+        let size = MemoryLayout<Int32>.size
+        guard CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: size,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: size,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        ) == kCMBlockBufferNoErr, let block = blockBuffer else {
+            return
+        }
+
+        let copyStatus = withUnsafeBytes(of: &bigEndianFrame) { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(
+                with: base,
+                blockBuffer: block,
+                offsetIntoDestination: 0,
+                dataLength: size
+            )
+        }
+        guard copyStatus == kCMBlockBufferNoErr else { return }
+
+        var sampleSize = size
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: timecodeFPS),
+            presentationTimeStamp: pts,
+            decodeTimeStamp: .invalid
+        )
+        var tcSample: CMSampleBuffer?
+        let status = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: block,
+            formatDescription: desc,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &tcSample
+        )
+        if status == noErr, let sample = tcSample {
+            tcInput.append(sample)
+        }
+    }
+
     // MARK: - Append Audio
 
     func appendAudio(sampleBuffer: CMSampleBuffer) {
@@ -365,6 +579,8 @@ final class VideoWriter {
         defer { lock.unlock() }
 
         guard isWritingFlag,
+              !isPausedFlag,
+              !needsResumeOffsetCalc,
               hasStartedSession,
               let writer = assetWriter,
               let aInput = audioInput,
@@ -373,10 +589,64 @@ final class VideoWriter {
             return
         }
 
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard pts.isValid, CMTimeCompare(pts, sessionStartPTS) >= 0 else { return }
+        let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard rawPTS.isValid else { return }
 
-        aInput.append(sampleBuffer)
+        let bufferToWrite: CMSampleBuffer
+        if CMTimeCompare(accumulatedPauseOffset, .zero) > 0 {
+            let adjustedPTS = CMTimeSubtract(rawPTS, accumulatedPauseOffset)
+            guard CMTimeCompare(adjustedPTS, sessionStartPTS) >= 0 else { return }
+            if let shifted = Self.offsetSampleBufferTiming(sampleBuffer, by: accumulatedPauseOffset) {
+                bufferToWrite = shifted
+            } else {
+                return
+            }
+        } else {
+            guard CMTimeCompare(rawPTS, sessionStartPTS) >= 0 else { return }
+            bufferToWrite = sampleBuffer
+        }
+
+        aInput.append(bufferToWrite)
+    }
+
+    private static func offsetSampleBufferTiming(_ sampleBuffer: CMSampleBuffer, by offset: CMTime) -> CMSampleBuffer? {
+        var count: CMItemCount = 0
+        guard CMSampleBufferGetSampleTimingInfoArray(
+            sampleBuffer,
+            entryCount: 0,
+            arrayToFill: nil,
+            entriesNeededOut: &count
+        ) == noErr, count > 0 else { return nil }
+
+        var timings = [CMSampleTimingInfo](
+            repeating: CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .invalid, decodeTimeStamp: .invalid),
+            count: count
+        )
+        guard CMSampleBufferGetSampleTimingInfoArray(
+            sampleBuffer,
+            entryCount: count,
+            arrayToFill: &timings,
+            entriesNeededOut: &count
+        ) == noErr else { return nil }
+
+        for i in 0..<timings.count {
+            if timings[i].presentationTimeStamp.isValid {
+                timings[i].presentationTimeStamp = CMTimeSubtract(timings[i].presentationTimeStamp, offset)
+            }
+            if timings[i].decodeTimeStamp.isValid {
+                timings[i].decodeTimeStamp = CMTimeSubtract(timings[i].decodeTimeStamp, offset)
+            }
+        }
+
+        var outBuffer: CMSampleBuffer?
+        let status = CMSampleBufferCreateCopyWithNewTiming(
+            allocator: kCFAllocatorDefault,
+            sampleBuffer: sampleBuffer,
+            sampleTimingEntryCount: timings.count,
+            sampleTimingArray: &timings,
+            sampleBufferOut: &outBuffer
+        )
+        return status == noErr ? outBuffer : nil
     }
 
     // MARK: - Stop & Finalize
@@ -389,24 +659,33 @@ final class VideoWriter {
         }
 
         isWritingFlag = false
+        isPausedFlag = false
+        needsResumeOffsetCalc = false
         let didStart = hasStartedSession
         let frameCount = writtenVideoFrames
         let vInput = videoInput
         let aInput = audioInput
+        let tcInput = timecodeInput
 
         if writer.status == .writing {
             vInput?.markAsFinished()
             aInput?.markAsFinished()
+            tcInput?.markAsFinished()
         }
 
         assetWriter = nil
         videoInput = nil
         pixelBufferAdaptor = nil
         audioInput = nil
+        timecodeInput = nil
+        timecodeFormatDesc = nil
         activeClip = nil
         hasStartedSession = false
         sessionStartPTS = .invalid
-        lastVideoPTS = .invalid
+        lastRawVideoPTS = .invalid
+        lastWrittenVideoPTS = .invalid
+        accumulatedPauseOffset = .zero
+        offSpeedConformFPS = nil
         writtenVideoFrames = 0
         lock.unlock()
 
@@ -455,8 +734,8 @@ final class VideoWriter {
         }
 
         let isoDate = ISO8601DateFormatter().string(from: Date())
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.3"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "12"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "13"
         let softwareStr = "OpenGateCam v\(ver) (\(build)) | \(meta.codecDetail) | \(meta.gammaDetail)"
         let artistStr = "Apple iPhone 11 Pro (\(meta.lensDetail))"
         let albumStr = "\(meta.gammaDetail) • \(meta.colorSpaceDetail)"
@@ -521,11 +800,35 @@ final class VideoWriter {
         return items
     }
 
-    private static func resolvedAudioSettings(recommended: [String: Any]?) -> [String: Any] {
+    private static func resolvedAudioSettings(
+        recommended: [String: Any]?,
+        audioCodec: AudioCodecOption,
+        fileType: AVFileType
+    ) -> [String: Any] {
         let session = AVAudioSession.sharedInstance()
         let sessionChannels = max(1, min(2, session.inputNumberOfChannels))
+        let sampleRate = session.sampleRate > 0 ? session.sampleRate : 48_000.0
+
+        // Uncompressed 24-bit / 48 kHz Linear PCM Lossless Audio (QuickTime `.mov` only)
+        if audioCodec == .pcm24Bit && fileType == .mov {
+            var pcm: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: sessionChannels,
+                AVLinearPCMBitDepthKey: 24,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ]
+            if sessionChannels == 2 {
+                var stereoLayout = AudioChannelLayout()
+                stereoLayout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo
+                pcm[AVChannelLayoutKey] = Data(bytes: &stereoLayout, count: MemoryLayout<AudioChannelLayout>.size)
+            }
+            return pcm
+        }
+
         if var settings = recommended {
-            // Ensure Stereo (2ch) is preserved whenever AVAudioSession is delivering 2 channels!
             let recChannels = (settings[AVNumberOfChannelsKey] as? Int) ?? 1
             if sessionChannels == 2 && recChannels < 2 {
                 settings[AVNumberOfChannelsKey] = 2
