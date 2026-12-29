@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import CoreImage
+import Photos
 import SwiftUI
 
 // MARK: - Resolved Embedded LUT Metadata for Non-Destructive In-App Media Playback
@@ -13,7 +14,7 @@ private struct ResolvedClipLUTPreview: Sendable {
     let exportCubeURL: URL?
 }
 
-// MARK: - In-App Blackmagic Media Browser (Documents/Clips/ + .gcsv + Non-Destructive Meta-LUT Player)
+// MARK: - In-App Blackmagic Media Browser (Unified Custom Folder + Apple Photos Sync + Meta-LUT Player)
 
 struct MediaBrowserView: View {
     @ObservedObject var appState: AppState
@@ -21,10 +22,11 @@ struct MediaBrowserView: View {
 
     @State private var selectedClip: RecordedClipItem?
     @State private var player: AVPlayer?
-    @State private var activeAsset: AVURLAsset?
+    @State private var activeAsset: AVAsset?
+    @State private var resolvedVideoShareURL: URL?
     @State private var resolvedLUT: ResolvedClipLUTPreview?
     @State private var applyLUTInPlayer: Bool = true
-    @State private var isLoadingPreviewLUT: Bool = false
+    @State private var isLoadingClip: Bool = false
     @State private var inspectTask: Task<Void, Never>?
 
     var body: some View {
@@ -33,9 +35,15 @@ struct MediaBrowserView: View {
                 // Clip List (Left Column)
                 List(selection: $selectedClip) {
                     if appState.recordedClips.isEmpty {
-                        Text("Belum ada klip di Documents/Clips/")
-                            .foregroundColor(.secondary)
-                            .padding(.vertical, 20)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Belum ada klip")
+                                .font(.headline)
+                                .foregroundColor(.secondary)
+                            Text("Folder aktif: \(appState.activeStorageFolderName)")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.vertical, 20)
                     } else {
                         ForEach(appState.recordedClips) { item in
                             Button {
@@ -43,28 +51,21 @@ struct MediaBrowserView: View {
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 3) {
-                                        HStack(spacing: 5) {
-                                            Text(item.videoURL.lastPathComponent)
-                                                .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                                        HStack(spacing: 4) {
+                                            Text(item.displayFileName)
+                                                .font(.system(size: 12, weight: .bold, design: .monospaced))
                                                 .foregroundColor(.white)
                                                 .lineLimit(1)
-                                            if item.hasGCSV {
-                                                Text(".GCSV")
-                                                    .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
-                                                    .foregroundColor(.black)
-                                                    .padding(.horizontal, 4)
-                                                    .padding(.vertical, 1)
-                                                    .background(Color.cyan)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                                            if item.isPhotosSynced {
+                                                badge("PHOTOS", fg: .white, bg: .blue)
+                                            }
+                                            if item.hasGyroflow {
+                                                badge(".GYRO", fg: .black, bg: .green)
+                                            } else if item.hasGCSV {
+                                                badge(".GCSV", fg: .black, bg: .cyan)
                                             }
                                             if item.hasCube {
-                                                Text("LUT 33³")
-                                                    .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
-                                                    .foregroundColor(.black)
-                                                    .padding(.horizontal, 4)
-                                                    .padding(.vertical, 1)
-                                                    .background(Color.yellow)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                                                badge("LUT", fg: .black, bg: .yellow)
                                             }
                                         }
                                         Text("\(item.formattedSize) • \(item.createdAt.formatted(date: .abbreviated, time: .shortened))")
@@ -86,16 +87,22 @@ struct MediaBrowserView: View {
                         }
                     }
                 }
-                .frame(width: 270)
+                .frame(width: 280)
 
                 Divider()
 
                 // Video Player & Actions (Right Area)
                 VStack(spacing: 10) {
-                    if let clip = selectedClip, let activePlayer = player {
+                    if let clip = selectedClip {
                         ZStack(alignment: .topLeading) {
-                            VideoPlayer(player: activePlayer)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            if let activePlayer = player {
+                                VideoPlayer(player: activePlayer)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            } else {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color.white.opacity(0.05))
+                                    .overlay(ProgressView("Memuat klip..."))
+                            }
 
                             // Live Non-Destructive Preview Pill (REC.709 / LUT vs RAW LOG)
                             if let lutInfo = resolvedLUT {
@@ -114,86 +121,110 @@ struct MediaBrowserView: View {
                         }
 
                         // Action Controls Bar
-                        HStack(spacing: 8) {
-                            if let lutInfo = resolvedLUT {
-                                Button {
-                                    applyLUTInPlayer.toggle()
-                                    Task { await rebuildPlayerComposition() }
-                                } label: {
-                                    Label(
-                                        applyLUTInPlayer ? "GDA / LUT ON" : "RAW LOG",
-                                        systemImage: applyLUTInPlayer ? "wand.and.stars" : "eye.slash"
-                                    )
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(applyLUTInPlayer ? .orange : .gray)
-                                .controlSize(.small)
-
-                                if let cubeURL = lutInfo.exportCubeURL {
-                                    ShareLink(item: cubeURL) {
-                                        Label(".cube", systemImage: "cube.transparent")
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                if let lutInfo = resolvedLUT {
+                                    Button {
+                                        applyLUTInPlayer.toggle()
+                                        Task { await rebuildPlayerComposition() }
+                                    } label: {
+                                        Label(
+                                            applyLUTInPlayer ? "GDA / LUT ON" : "RAW LOG",
+                                            systemImage: applyLUTInPlayer ? "wand.and.stars" : "eye.slash"
+                                        )
                                     }
-                                    .buttonStyle(.bordered)
-                                    .tint(.yellow)
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(applyLUTInPlayer ? .orange : .gray)
+                                    .controlSize(.small)
+
+                                    if let cubeURL = lutInfo.exportCubeURL {
+                                        ShareLink(item: cubeURL) {
+                                            Label(".cube", systemImage: "cube.transparent")
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .tint(.yellow)
+                                        .controlSize(.small)
+                                    }
+                                }
+
+                                if let shareVideoURL = clip.videoURL ?? resolvedVideoShareURL {
+                                    ShareLink(item: shareVideoURL) {
+                                        Label("Video", systemImage: "square.and.arrow.up")
+                                    }
+                                    .buttonStyle(.borderedProminent)
                                     .controlSize(.small)
                                 }
-                            }
 
-                            ShareLink(item: clip.videoURL) {
-                                Label("Video", systemImage: "square.and.arrow.up")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                                if let gfURL = clip.gyroflowURL {
+                                    ShareLink(item: gfURL) {
+                                        Label(".gyroflow", systemImage: "sparkles")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(.green)
+                                    .controlSize(.small)
+                                }
 
-                            if let gcsv = clip.gcsvURL {
-                                ShareLink(item: gcsv) {
-                                    Label(".gcsv", systemImage: "gyroscope")
+                                if let gcsv = clip.gcsvURL {
+                                    ShareLink(item: gcsv) {
+                                        Label(".gcsv", systemImage: "gyroscope")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(.cyan)
+                                    .controlSize(.small)
+                                }
+
+                                if !clip.isPhotosSynced, clip.videoURL != nil {
+                                    Button {
+                                        appState.syncClipToPhotos(clip, removeLocalDuplicate: appState.syncPhotosNoDuplicate)
+                                    } label: {
+                                        Label(
+                                            appState.syncPhotosNoDuplicate ? "Move → Photos" : "Copy → Photos",
+                                            systemImage: "photo.on.rectangle"
+                                        )
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+
+                                Button(role: .destructive) {
+                                    inspectTask?.cancel()
+                                    player?.pause()
+                                    player = nil
+                                    activeAsset = nil
+                                    resolvedVideoShareURL = nil
+                                    resolvedLUT = nil
+                                    selectedClip = nil
+                                    appState.deleteRecordedClip(clip)
+                                } label: {
+                                    Image(systemName: "trash")
                                 }
                                 .buttonStyle(.bordered)
-                                .tint(.cyan)
                                 .controlSize(.small)
                             }
-
-                            Button {
-                                appState.exportClipToPhotos(clip)
-                            } label: {
-                                Label("Photos", systemImage: "photo.on.rectangle")
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-
-                            Spacer()
-
-                            Button(role: .destructive) {
-                                inspectTask?.cancel()
-                                activePlayer.pause()
-                                player = nil
-                                activeAsset = nil
-                                resolvedLUT = nil
-                                selectedClip = nil
-                                appState.deleteRecordedClip(clip)
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
                         }
 
-                        // Info Footer (Non-Destructive Meta-LUT + Gyroflow hint)
+                        // Info Footer (Non-Destructive Meta-LUT + Gyroflow + Photos Sync hint)
                         HStack(spacing: 8) {
-                            if isLoadingPreviewLUT {
+                            if isLoadingClip {
                                 ProgressView().scaleEffect(0.7)
-                                Text("Membaca Embedded Meta-LUT...")
+                                Text("Memuat video & Meta-LUT...")
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                             } else if let lutInfo = resolvedLUT {
                                 Text("\(lutInfo.detailLabel) • File asli tetap Log murni untuk DaVinci Resolve.")
                                     .font(.caption2)
                                     .foregroundColor(.yellow.opacity(0.9))
-                            } else if clip.hasGCSV {
-                                Text("Tip Gyroflow: transfer video + .gcsv lewat Files app / AirDrop / Kabel.")
+                                    .lineLimit(1)
+                            } else if clip.hasGyroflow {
+                                Text("Tip Gyroflow: buka file .gyroflow bersama .mov & .gcsv → profil lensa otomatis dimuat!")
                                     .font(.caption2)
-                                    .foregroundColor(.secondary)
+                                    .foregroundColor(.green.opacity(0.9))
+                                    .lineLimit(1)
+                            } else if clip.isPhotosOnly {
+                                Text("Tersinkron di Apple Photos (Album OpenGateCam) tanpa duplikat lokal.")
+                                    .font(.caption2)
+                                    .foregroundColor(.cyan.opacity(0.85))
+                                    .lineLimit(1)
                             }
                             Spacer()
                         }
@@ -212,7 +243,7 @@ struct MediaBrowserView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.black)
             }
-            .navigationTitle("Media (Documents/Clips)")
+            .navigationTitle("Media • \(appState.activeStorageFolderName)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -224,7 +255,7 @@ struct MediaBrowserView: View {
                 }
             }
             .onAppear {
-                appState.refreshMediaLibrary()
+                appState.requestPhotosReadAndRefreshMedia()
                 if selectedClip == nil, let first = appState.recordedClips.first {
                     selectClip(first)
                 }
@@ -236,28 +267,59 @@ struct MediaBrowserView: View {
         }
     }
 
-    // MARK: - Selection & Non-Destructive Embedded Meta-LUT Inspection
+    private func badge(_ text: String, fg: Color, bg: Color) -> some View {
+        Text(text)
+            .font(.system(size: 8, weight: .heavy, design: .monospaced))
+            .foregroundColor(fg)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .background(bg)
+            .clipShape(RoundedRectangle(cornerRadius: 3))
+    }
+
+    // MARK: - Selection & Unified Local/Photos AVAsset Loader + Meta-LUT Inspection
 
     private func selectClip(_ item: RecordedClipItem) {
         inspectTask?.cancel()
         selectedClip = item
         resolvedLUT = nil
+        resolvedVideoShareURL = item.videoURL
         applyLUTInPlayer = true
-        isLoadingPreviewLUT = true
+        isLoadingClip = true
         player?.pause()
-
-        let asset = AVURLAsset(url: item.videoURL)
-        activeAsset = asset
-        let initialItem = AVPlayerItem(asset: asset)
-        let newPlayer = AVPlayer(playerItem: initialItem)
-        player = newPlayer
+        player = nil
+        activeAsset = nil
 
         inspectTask = Task {
+            let loadedAsset: AVAsset?
+            if let localURL = item.videoURL {
+                loadedAsset = AVURLAsset(url: localURL)
+            } else if let photoID = item.photoAssetID {
+                loadedAsset = await Self.loadPhotosAVAsset(localIdentifier: photoID)
+            } else {
+                loadedAsset = nil
+            }
+
+            guard !Task.isCancelled, let asset = loadedAsset else {
+                await MainActor.run { self.isLoadingClip = false }
+                return
+            }
+
+            let urlFromAsset = (asset as? AVURLAsset)?.url
+            await MainActor.run {
+                self.activeAsset = asset
+                if self.resolvedVideoShareURL == nil {
+                    self.resolvedVideoShareURL = urlFromAsset
+                }
+                self.player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+            }
+
             let detected = await Self.inspectEmbeddedLUT(for: item, asset: asset)
             guard !Task.isCancelled else { return }
+
             await MainActor.run {
                 self.resolvedLUT = detected
-                self.isLoadingPreviewLUT = false
+                self.isLoadingClip = false
             }
             if detected != nil {
                 await rebuildPlayerComposition()
@@ -265,6 +327,20 @@ struct MediaBrowserView: View {
                 await MainActor.run {
                     self.player?.play()
                 }
+            }
+        }
+    }
+
+    private static func loadPhotosAVAsset(localIdentifier: String) async -> AVAsset? {
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+        guard let phAsset = fetched.firstObject else { return nil }
+
+        return await withCheckedContinuation { continuation in
+            let opts = PHVideoRequestOptions()
+            opts.isNetworkAccessAllowed = true
+            opts.deliveryMode = .highQualityFormat
+            PHImageManager.default().requestAVAsset(forVideo: phAsset, options: opts) { avAsset, _, _ in
+                continuation.resume(returning: avAsset)
             }
         }
     }
@@ -313,7 +389,7 @@ struct MediaBrowserView: View {
 
     private static func inspectEmbeddedLUT(
         for clip: RecordedClipItem,
-        asset: AVURLAsset
+        asset: AVAsset
     ) async -> ResolvedClipLUTPreview? {
         var metaPayload: EmbeddedMetaLUTPayload?
         var embeddedCubeText: String?

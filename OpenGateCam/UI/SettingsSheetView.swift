@@ -32,6 +32,7 @@ struct SettingsSheetView: View {
 
     @State private var showCubeImporter = false
     @State private var showLog2JSONImporter = false
+    @State private var showCustomFolderPicker = false
 
     private let cubeUTType = UTType(filenameExtension: "cube") ?? .data
 
@@ -116,6 +117,15 @@ struct SettingsSheetView: View {
             ) { result in
                 if case .success(let urls) = result, let url = urls.first {
                     appState.importAppleLog2JSON(from: url)
+                }
+            }
+            .fileImporter(
+                isPresented: $showCustomFolderPicker,
+                allowedContentTypes: [.folder],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    appState.setCustomStorageFolder(url: url)
                 }
             }
         }
@@ -277,8 +287,48 @@ struct SettingsSheetView: View {
                         .font(.caption.monospaced())
                         .foregroundColor(.green)
                 }
+            }
 
-                Toggle("Auto-Export ke Photos", isOn: $appState.autoExportToPhotos)
+            Section("Folder Penyimpanan & Sync Photos") {
+                HStack {
+                    Text("Folder Aktif")
+                    Spacer()
+                    Text(appState.activeStorageFolderName)
+                        .font(.caption)
+                        .foregroundColor(appState.isUsingCustomFolder ? .cyan : .secondary)
+                        .lineLimit(1)
+                }
+
+                Button {
+                    showCustomFolderPicker = true
+                } label: {
+                    Label("Pilih Folder Custom (Files / iCloud / SSD)...", systemImage: "folder.badge.plus")
+                }
+                .disabled(appState.isRecording)
+
+                if appState.isUsingCustomFolder {
+                    Button(role: .destructive) {
+                        appState.resetStorageFolderToDefault()
+                    } label: {
+                        Label("Reset ke Default (OpenGateCam/Clips)", systemImage: "arrow.uturn.backward")
+                    }
+                    .disabled(appState.isRecording)
+                }
+
+                Toggle("Sync Photos Bawaan (Tanpa Duplikat)", isOn: Binding(
+                    get: { appState.syncPhotosNoDuplicate },
+                    set: { enabled in
+                        appState.syncPhotosNoDuplicate = enabled
+                        if enabled { appState.autoExportToPhotos = false }
+                    }
+                ))
+                Text("Video otomatis disimpan ke Apple Photos (Album OpenGateCam) & duplikat lokal dihapus. Media Player di app tetap sinkron untuk putar/hapus + .gcsv/.gyroflow tetap tersimpan di folder.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                if !appState.syncPhotosNoDuplicate {
+                    Toggle("Auto-Salin juga ke Photos (Simpan di Kedua Tempat)", isOn: $appState.autoExportToPhotos)
+                }
             }
 
             Section("Exposure, Auto-Lock & Camera Behavior") {
@@ -412,9 +462,15 @@ struct SettingsSheetView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Text("Disimpan berdampingan (CLIP_XXXX.mov + CLIP_XXXX.gcsv) di Files app → OpenGateCam/Clips dengan orientasi Landscape Left/Right otomatis.")
+                Text("Disimpan berdampingan: CLIP_XXXX.mov + .gcsv + .gyroflow (auto profil lensa per lensa + Horizon Lock + Top→Bottom readout). Buka file .gyroflow di Gyroflow PC untuk langsung load profil lensa!")
                     .font(.caption)
                     .foregroundColor(.secondary)
+
+                Button {
+                    appState.exportGyroflowLensProfilesToFolder()
+                } label: {
+                    Label("Export 4 Profil Lensa Gyroflow (.json) ke Folder", systemImage: "square.and.arrow.down.on.square")
+                }
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {

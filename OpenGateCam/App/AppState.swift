@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import CoreMedia
 import Foundation
+import Photos
 import QuartzCore
 import simd
 import SwiftUI
@@ -136,6 +137,7 @@ private struct PersistedAppSettings: Codable {
     var bitrateMbps: Double
     var gopLengthRaw: Int
     var autoExportToPhotos: Bool
+    var syncPhotosNoDuplicate: Bool?
 
     var audioGainTrimDB: Float
     var preferAllMicsAudio: Bool?
@@ -256,6 +258,9 @@ final class AppState: ObservableObject {
     @Published var offSpeedConform: OffSpeedConformOption = .off
     @Published var enableTimecodeTrack: Bool = true
     @Published var autoExportToPhotos: Bool = false
+    @Published var syncPhotosNoDuplicate: Bool = false
+    @Published var activeStorageFolderName: String = "OpenGateCam/Clips (Default)"
+    @Published var isUsingCustomFolder: Bool = false
 
     // MARK: - Audio Pro & Compact VU Meter
     @Published var micMode: MicModeOption = .auto
@@ -339,6 +344,9 @@ final class AppState: ObservableObject {
 
     private let zoomLock = NSLock()
     private var atomicDigitalZoomFactor: Float = 1.0
+    private let opticalLock = NSLock()
+    private var latestIntrinsicMatrix: simd_float3x3?
+    private var latestHorizontalFOVDegrees: Float = 66.0
 
     // Cubic-Bezier Smooth Digital Zoom Animator State
     private var zoomDisplayLink: CADisplayLink?
@@ -446,6 +454,7 @@ final class AppState: ObservableObject {
         self.audioManager.setLimiterEnabled(enableAudioLimiter)
         self.audioManager.setMixBackgroundMusicEnabled(mixBackgroundMusic)
         self.refreshSavedPresetSlots()
+        self.syncStorageFolderMetadata()
 
         wireSubsystems()
         observeDeviceMonitors()
@@ -517,6 +526,7 @@ final class AppState: ObservableObject {
             bitrateMbps: bitrateMbps,
             gopLengthRaw: gopLength.rawValue,
             autoExportToPhotos: autoExportToPhotos,
+            syncPhotosNoDuplicate: syncPhotosNoDuplicate,
             audioGainTrimDB: audioGainTrimDB,
             preferAllMicsAudio: micMode == .stereoFull,
             micModeRaw: micMode.rawValue,
@@ -623,6 +633,7 @@ final class AppState: ObservableObject {
         bitrateMbps = min(max(saved.bitrateMbps, 15.0), 150.0)
         if let gop = GOPLengthOption(rawValue: saved.gopLengthRaw) { gopLength = gop }
         autoExportToPhotos = saved.autoExportToPhotos
+        if let syncNoDup = saved.syncPhotosNoDuplicate { syncPhotosNoDuplicate = syncNoDup }
 
         audioGainTrimDB = saved.audioGainTrimDB
         if let rawMic = saved.micModeRaw, let parsedMic = MicModeOption(rawValue: rawMic) {
@@ -786,6 +797,11 @@ final class AppState: ObservableObject {
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
             let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+
+            self.opticalLock.lock()
+            if let k = intrinsics { self.latestIntrinsicMatrix = k }
+            if fov > 10.0 { self.latestHorizontalFOVDegrees = fov }
+            self.opticalLock.unlock()
 
             // Lightweight Vision subject tracking (~15 Hz cap, non-blocking)
             if tracker.isActive {
@@ -1932,10 +1948,29 @@ final class AppState: ObservableObject {
             }
 
             if shouldLogGCSV {
+                opticalLock.lock()
+                let capturedK = latestIntrinsicMatrix
+                let capturedFOV = latestHorizontalFOVDegrees
+                opticalLock.unlock()
+
+                let opticalInfo = GyroflowClipOpticalInfo(
+                    lens: selectedLens,
+                    captureWidth: Int(activeCaptureDimensions.width),
+                    captureHeight: Int(activeCaptureDimensions.height),
+                    outputWidth: Int(outDims.width),
+                    outputHeight: Int(outDims.height),
+                    fps: targetFPS,
+                    horizontalFOVDegrees: capturedFOV,
+                    digitalZoomFactor: currentDigitalZoomFactor,
+                    intrinsicMatrix: capturedK
+                )
+
                 gcsvLogger.beginSession(
                     gcsvURL: clip.sidecarGCSVURL,
+                    gyroflowURL: clip.sidecarGyroflowURL,
                     videoFileName: clip.fileName,
                     lens: selectedLens,
+                    opticalInfo: opticalInfo,
                     liveEISActive: gyroEISLevel.isActive,
                     isLandscapeLeft: isLandscapeLeft
                 )
@@ -1981,7 +2016,8 @@ final class AppState: ObservableObject {
         accumulatedRecordedSeconds = 0
         let wasLoggingGCSV = isGCSVRecordingActive
         isGCSVRecordingActive = false
-        let shouldExportPhotos = autoExportToPhotos
+        let shouldSyncNoDup = syncPhotosNoDuplicate
+        let shouldExportPhotos = autoExportToPhotos || shouldSyncNoDup
         let cubeTextToSave = pendingCubeTextForRecording
         pendingCubeTextForRecording = nil
 
@@ -2019,16 +2055,32 @@ final class AppState: ObservableObject {
                         self.refreshMediaLibrary()
                     } catch {}
                 }
-                let gcsvSuffix = wasLoggingGCSV ? " + .gcsv" : ""
+                let gcsvSuffix = wasLoggingGCSV ? " + .gcsv + .gyroflow" : ""
                 let cubeSuffix = savedCube ? " + .cube" : ""
-                self.showTemporaryStatus("Tersimpan: \(clip.fileName)\(gcsvSuffix)\(cubeSuffix)")
                 if shouldExportPhotos {
                     Task {
-                        let exportResult = await self.clipStore.exportToPhotos(videoURL: clip.videoURL)
-                        if case .failure(let err) = exportResult {
-                            self.errorBanner = err.localizedDescription
+                        let syncResult = await self.clipStore.syncVideoToPhotos(
+                            videoURL: clip.videoURL,
+                            baseName: clip.baseName,
+                            removeLocalAfterSync: shouldSyncNoDup
+                        )
+                        await MainActor.run {
+                            self.refreshMediaLibrary()
+                            self.refreshClipAndStorageInfo()
+                            switch syncResult {
+                            case .success:
+                                if shouldSyncNoDup {
+                                    self.showTemporaryStatus("Sync ke Photos (No Duplikat): \(clip.baseName)\(gcsvSuffix)\(cubeSuffix)")
+                                } else {
+                                    self.showTemporaryStatus("Tersimpan + Photos: \(clip.fileName)\(gcsvSuffix)\(cubeSuffix)")
+                                }
+                            case .failure(let err):
+                                self.errorBanner = err.localizedDescription
+                            }
                         }
                     }
+                } else {
+                    self.showTemporaryStatus("Tersimpan: \(clip.fileName)\(gcsvSuffix)\(cubeSuffix)")
                 }
             case .failure(let error):
                 self.errorBanner = error.localizedDescription
@@ -2036,24 +2088,98 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - Media Library
+    // MARK: - Media Library, Custom Storage Folder & Apple Photos Sync
+
+    func syncStorageFolderMetadata() {
+        activeStorageFolderName = clipStore.activeFolderDisplayName
+        isUsingCustomFolder = clipStore.isUsingCustomFolder
+    }
+
+    func setCustomStorageFolder(url: URL) {
+        guard !isRecording else { return }
+        switch clipStore.setCustomFolder(url: url) {
+        case .success(let folderName):
+            syncStorageFolderMetadata()
+            refreshClipAndStorageInfo()
+            refreshMediaLibrary()
+            showTemporaryStatus("Folder penyimpanan: \(folderName)")
+        case .failure(let err):
+            errorBanner = err.localizedDescription
+        }
+    }
+
+    func resetStorageFolderToDefault() {
+        guard !isRecording else { return }
+        clipStore.resetToDefaultFolder()
+        syncStorageFolderMetadata()
+        refreshClipAndStorageInfo()
+        refreshMediaLibrary()
+        showTemporaryStatus("Folder penyimpanan kembali ke Default (OpenGateCam/Clips)")
+    }
+
+    func exportGyroflowLensProfilesToFolder() {
+        let dir = clipStore.clipsDirectoryURL.appendingPathComponent("GyroflowProfiles", isDirectory: true)
+        let files = GCSVLogger.exportLensProfilesJSON(to: dir)
+        if files.isEmpty {
+            errorBanner = "Gagal membuat file Lens Profile JSON."
+        } else {
+            showTemporaryStatus("Tersimpan \(files.count) profil lensa di \(activeStorageFolderName)/GyroflowProfiles/")
+        }
+    }
 
     func refreshMediaLibrary() { recordedClips = clipStore.listRecordedClips() }
 
+    func requestPhotosReadAndRefreshMedia() {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if status == .notDetermined {
+            Task {
+                _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+                await MainActor.run {
+                    self.refreshMediaLibrary()
+                }
+            }
+        } else {
+            refreshMediaLibrary()
+        }
+    }
+
     func deleteRecordedClip(_ item: RecordedClipItem) {
-        clipStore.deleteClip(item)
-        refreshMediaLibrary()
-        refreshClipAndStorageInfo()
+        Task {
+            await clipStore.deleteClip(item)
+            await MainActor.run {
+                self.refreshMediaLibrary()
+                self.refreshClipAndStorageInfo()
+            }
+        }
+    }
+
+    func syncClipToPhotos(_ item: RecordedClipItem, removeLocalDuplicate: Bool) {
+        guard let url = item.videoURL else { return }
+        Task {
+            let res = await clipStore.syncVideoToPhotos(
+                videoURL: url,
+                baseName: item.baseName,
+                removeLocalAfterSync: removeLocalDuplicate
+            )
+            await MainActor.run {
+                self.refreshMediaLibrary()
+                self.refreshClipAndStorageInfo()
+                switch res {
+                case .success:
+                    self.showTemporaryStatus(
+                        removeLocalDuplicate
+                            ? "Dipindah ke Photos (tanpa duplikat)"
+                            : "Disalin ke Photos (Album OpenGateCam)"
+                    )
+                case .failure(let err):
+                    self.errorBanner = err.localizedDescription
+                }
+            }
+        }
     }
 
     func exportClipToPhotos(_ item: RecordedClipItem) {
-        Task {
-            let res = await clipStore.exportToPhotos(videoURL: item.videoURL)
-            switch res {
-            case .success: showTemporaryStatus("Diekspor ke Photos")
-            case .failure(let err): errorBanner = err.localizedDescription
-            }
-        }
+        syncClipToPhotos(item, removeLocalDuplicate: syncPhotosNoDuplicate)
     }
 
     // MARK: - Timers & Formatters
@@ -2252,11 +2378,11 @@ final class AppState: ObservableObject {
     }
 
     static var appShortVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.6.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.6.1"
     }
 
     static var appBuildNumber: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "19"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "20"
     }
 
     static var appVersionDisplay: String {

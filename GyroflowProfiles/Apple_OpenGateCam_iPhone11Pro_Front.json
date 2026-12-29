@@ -1,0 +1,163 @@
+{
+  "name": "Apple_OpenGateCam_iPhone11Pro_Front_4by3_3072x2304",
+  "note": "iPhone 11 Pro OpenGateCam (No OIS)",
+  "calibrated_by": "OpenGateCam",
+  "camera_brand": "Apple",
+  "camera_model": "OpenGateCam",
+  "lens_model": "Front",
+  "camera_setting": "4:3 Open Gate",
+  "calib_dimension": {
+    "w": 3072,
+    "h": 2304
+  },
+  "orig_dimension": {
+    "w": 3072,
+    "h": 2304
+  },
+  "output_dimension": {
+    "w": 3072,
+    "h": 2304
+  },
+  "frame_readout_time": 12.0,
+  "frame_readout_direction": "TopToBottom",
+  "input_horizontal_stretch": 1.0,
+  "input_vertical_stretch": 1.0,
+  "num_images": 1,
+  "fps": 24.0,
+  "official": false,
+  "asymmetrical": false,
+  "distortion_model": "opencv_fisheye",
+  "fisheye_params": {
+    "RMS_error": 0.0,
+    "camera_matrix": [
+      [
+        2114.12,
+        0.0,
+        1536.0
+      ],
+      [
+        0.0,
+        2114.12,
+        1152.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "distortion_coeffs": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "identifier": "apple-opengatecam-front-3072x2304@24000",
+  "calibrator_version": "1.6.1",
+  "date": "2026-12-29",
+  "compatible_settings": [
+    {
+      "width": 4032,
+      "height": 3024,
+      "identifier": "apple-opengatecam-front-4032x3024@24000",
+      "fps": 24.0
+    },
+    {
+      "width": 4032,
+      "height": 3024,
+      "identifier": "apple-opengatecam-front-4032x3024@25000",
+      "fps": 25.0
+    },
+    {
+      "width": 4032,
+      "height": 3024,
+      "identifier": "apple-opengatecam-front-4032x3024@30000",
+      "fps": 30.0
+    },
+    {
+      "width": 3072,
+      "height": 2304,
+      "identifier": "apple-opengatecam-front-3072x2304@24000",
+      "fps": 24.0
+    },
+    {
+      "width": 3072,
+      "height": 2304,
+      "identifier": "apple-opengatecam-front-3072x2304@25000",
+      "fps": 25.0
+    },
+    {
+      "width": 3072,
+      "height": 2304,
+      "identifier": "apple-opengatecam-front-3072x2304@30000",
+      "fps": 30.0
+    },
+    {
+      "width": 2048,
+      "height": 1536,
+      "identifier": "apple-opengatecam-front-2048x1536@24000",
+      "fps": 24.0
+    },
+    {
+      "width": 2048,
+      "height": 1536,
+      "identifier": "apple-opengatecam-front-2048x1536@25000",
+      "fps": 25.0
+    },
+    {
+      "width": 2048,
+      "height": 1536,
+      "identifier": "apple-opengatecam-front-2048x1536@30000",
+      "fps": 30.0
+    },
+    {
+      "width": 3840,
+      "height": 2160,
+      "identifier": "apple-opengatecam-front-3840x2160@24000",
+      "fps": 24.0
+    },
+    {
+      "width": 3840,
+      "height": 2160,
+      "identifier": "apple-opengatecam-front-3840x2160@25000",
+      "fps": 25.0
+    },
+    {
+      "width": 3840,
+      "height": 2160,
+      "identifier": "apple-opengatecam-front-3840x2160@30000",
+      "fps": 30.0
+    },
+    {
+      "width": 3840,
+      "height": 2160,
+      "identifier": "apple-opengatecam-front-3840x2160@60000",
+      "fps": 60.0
+    },
+    {
+      "width": 1920,
+      "height": 1080,
+      "identifier": "apple-opengatecam-front-1920x1080@24000",
+      "fps": 24.0
+    },
+    {
+      "width": 1920,
+      "height": 1080,
+      "identifier": "apple-opengatecam-front-1920x1080@25000",
+      "fps": 25.0
+    },
+    {
+      "width": 1920,
+      "height": 1080,
+      "identifier": "apple-opengatecam-front-1920x1080@30000",
+      "fps": 30.0
+    },
+    {
+      "width": 1920,
+      "height": 1080,
+      "identifier": "apple-opengatecam-front-1920x1080@60000",
+      "fps": 60.0
+    }
+  ]
+}
