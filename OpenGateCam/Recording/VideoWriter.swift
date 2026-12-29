@@ -170,6 +170,7 @@ final class VideoWriter {
 
     private var activeClip: ClipDescriptor?
     private var is10BitSession: Bool = false
+    private var activeColorMetadata: ColorMetadataTag = .rec709Neutral
     private var isWritingFlag: Bool = false
     private var isPausedFlag: Bool = false
     private var needsResumeOffsetCalc: Bool = false
@@ -387,6 +388,7 @@ final class VideoWriter {
         self.pixelBufferAdaptor = adaptor
         self.activeClip = configuration.clip
         self.is10BitSession = configuration.codec.is10Bit
+        self.activeColorMetadata = configuration.colorMetadata
         self.offSpeedConformFPS = configuration.offSpeedConformFPS
         self.nominalFrameDuration = CMTime(seconds: 1.0 / max(configuration.targetFPS, 1.0), preferredTimescale: 600)
         self.hasStartedSession = false
@@ -478,6 +480,14 @@ final class VideoWriter {
             lock.unlock()
             return false
         }
+
+        // CRITICAL: Tag destination CVPixelBuffer with the EXACT same color attachments as AVVideoColorPropertiesKey
+        // so Apple VideoToolbox performs 100% bit-exact pass-through (NO hidden Rec.709 -> PQ/HLG pixel conversion!).
+        Self.applyMatchingColorAttachments(
+            to: dstBuffer,
+            colorMetadata: activeColorMetadata,
+            is10Bit: is10BitSession
+        )
 
         if !hasStartedSession {
             writer.startSession(atSourceTime: writePTS)
@@ -649,6 +659,43 @@ final class VideoWriter {
         return status == noErr ? outBuffer : nil
     }
 
+    private static func applyMatchingColorAttachments(
+        to pixelBuffer: CVPixelBuffer,
+        colorMetadata: ColorMetadataTag,
+        is10Bit: Bool
+    ) {
+        let primaries: CFString
+        let transfer: CFString
+        let matrix: CFString
+
+        switch colorMetadata {
+        case .rec709Neutral:
+            primaries = kCVImageBufferColorPrimaries_ITU_R_709_2
+            transfer = kCVImageBufferTransferFunction_ITU_R_709_2
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        case .displayP3:
+            primaries = kCVImageBufferColorPrimaries_P3_D65
+            transfer = kCVImageBufferTransferFunction_ITU_R_709_2
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        case .ituR2020:
+            primaries = kCVImageBufferColorPrimaries_ITU_R_2020
+            transfer = kCVImageBufferTransferFunction_ITU_R_709_2
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_2020
+        case .ituR2020PQ:
+            primaries = kCVImageBufferColorPrimaries_ITU_R_2020
+            transfer = is10Bit ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ : kCVImageBufferTransferFunction_ITU_R_709_2
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_2020
+        case .ituR2020HLG:
+            primaries = kCVImageBufferColorPrimaries_ITU_R_2020
+            transfer = is10Bit ? kCVImageBufferTransferFunction_ITU_R_2100_HLG : kCVImageBufferTransferFunction_ITU_R_709_2
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_2020
+        }
+
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, primaries, .shouldPropagate)
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, transfer, .shouldPropagate)
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, matrix, .shouldPropagate)
+    }
+
     // MARK: - Stop & Finalize
 
     func finish(completion: @escaping (Result<ClipDescriptor, Error>) -> Void) {
@@ -734,8 +781,8 @@ final class VideoWriter {
         }
 
         let isoDate = ISO8601DateFormatter().string(from: Date())
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.1"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "14"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.2"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "15"
         let softwareStr = "OpenGateCam v\(ver) (\(build)) | \(meta.codecDetail) | \(meta.gammaDetail)"
         let artistStr = "Apple iPhone 11 Pro (\(meta.lensDetail))"
         let albumStr = "\(meta.gammaDetail) • \(meta.colorSpaceDetail)"
